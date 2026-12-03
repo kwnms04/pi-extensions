@@ -69,3 +69,7 @@ Pi가 도구를 실행해 결과와 함께 `streamSimple`을 다시 부르면, �
 - agy `usage`는 대화 누적값. 턴마다 새 프로세스로 이어가도 프롬프트 캐시가 맞음.
 - agy `--model`은 표시 이름을 받음(예: `"Gemini 4 Carbon (Low)"`).
 - agy 장기 실행 입력 형식: `--print= --input-format stream-json`, `{"event":"user","message":{"role":"user","content":"..."}}`.
+- Claude in-process MCP 호출의 `params._meta["claudecode/toolUseId"]`에 `tool_use` ID가 들어옴 → 결과를 ID로 정확히 매칭.
+- 저수준 MCP `Server` 핸들러로 Pi 도구의 JSON Schema를 변환 없이 노출 가능(zod 변환 불필요).
+- Claude Code는 첫 도구를 메시지가 끝나기 전에 실행 시작하고, 한 메시지의 여러 도구를 순서대로 실행함 → 먼저 도착한 Pi 결과는 ID별로 보관.
+- Pi는 도구 실행 중 중단되면 내용 없는 `aborted` 어시스턴트 메시지를 스스로 기록함 → 이어가기 판단에서 건너뜀.

@@ -6,10 +6,18 @@ import { type AgyModel, fetchAgyModels, readAgyModelsCache, writeAgyModelsCache 
 import { claudeAuthStatus, hasClaudeCredentials, resolveExecutable, runVersion } from "./cli.ts";
 import { type BridgeConfig, type ConfigSource, loadConfig, piAgentDir } from "./config.ts";
 import { debug, setDebug } from "./debug.ts";
+import { ClaudeEngine } from "./claude/engine.ts";
 import { agyModels, BRIDGE_API, claudeModels, engineFor, PROVIDER_ID } from "./models.ts";
+import type { EngineSession } from "./session-plan.ts";
 import { errorStream } from "./stream-util.ts";
 
-const LOADED_KEY = Symbol.for("pi-bridge.loaded");
+export const SESSION_ENTRY = "pi-bridge";
+
+/** Persisted per Pi session as a custom entry. */
+export interface PersistedState {
+	piSessionId: string;
+	claude?: EngineSession;
+}
 
 type AgyStatus = { state: "unknown" } | { state: "ok"; fetchedAt: number } | { state: "signed-out" } | { state: "error"; error: string };
 
@@ -20,9 +28,23 @@ export class Bridge {
 	agyExe?: string;
 	agyAvailable?: AgyModel[];
 	agyStatus: AgyStatus = { state: "unknown" };
+	cwd = process.cwd();
+	piSessionId?: string;
+	/** Engine session changed since the last persisted entry. */
+	dirty = false;
+	readonly claude: ClaudeEngine;
 	private refreshing?: Promise<void>;
 
-	constructor(private pi: ExtensionAPI) {}
+	constructor(private pi: ExtensionAPI) {
+		this.claude = new ClaudeEngine({
+			config: () => this.config,
+			executable: () => this.claudeExe,
+			cwd: () => this.cwd,
+			onSession: () => {
+				this.dirty = true;
+			},
+		});
+	}
 
 	get cachePath(): string {
 		return join(piAgentDir(), "bridge", "agy-models.json");
@@ -107,9 +129,42 @@ export class Bridge {
 		return this.refreshing;
 	}
 
-	stream(model: Model<any>, _context: TranscriptContext, _options?: SimpleStreamOptions): AssistantMessageEventStream {
+	stream(model: Model<any>, context: TranscriptContext, options?: SimpleStreamOptions): AssistantMessageEventStream {
 		const engine = engineFor(model.id);
+		if (engine === "claude") return this.claude.stream(model, context, options);
 		return errorStream(model, `pi-bridge: the ${engine} engine is not implemented yet.`);
+	}
+
+	/** Restore engine sessions from the latest bridge entry on the current branch. */
+	restore(ctx: ExtensionContext): void {
+		const id = ctx.sessionManager.getSessionId();
+		this.piSessionId = id;
+		const branch = ctx.sessionManager.getBranch();
+		let state: PersistedState | undefined;
+		for (let i = branch.length - 1; i >= 0; i--) {
+			const e = branch[i] as { type: string; customType?: string; data?: PersistedState };
+			if (e.type !== "custom" || e.customType !== SESSION_ENTRY) continue;
+			// A forked session inherits its parent's entries; never resume the parent's engine sessions.
+			if (e.data?.piSessionId === id) state = e.data;
+			break;
+		}
+		this.claude.setSession(state?.claude);
+		this.dirty = false;
+		debug("restore", { id, claude: state?.claude?.sessionId });
+	}
+
+	reset(ctx: ExtensionContext): void {
+		this.piSessionId = ctx.sessionManager.getSessionId();
+		this.claude.setSession(undefined);
+		this.dirty = false;
+	}
+
+	persist(): void {
+		if (!this.dirty || !this.piSessionId) return;
+		this.dirty = false;
+		const state: PersistedState = { piSessionId: this.piSessionId, claude: this.claude.session };
+		this.pi.appendEntry(SESSION_ENTRY, state);
+		debug("persist", state);
 	}
 
 	async status(): Promise<string> {
@@ -141,13 +196,6 @@ export class Bridge {
 }
 
 export default async function (pi: ExtensionAPI) {
-	const g = globalThis as Record<symbol, unknown>;
-	if (g[LOADED_KEY]) {
-		pi.on("session_start", (_event, ctx) => ctx.ui.notify("pi-bridge is loaded more than once in this process; the extra copy is inactive.", "warning"));
-		return;
-	}
-	g[LOADED_KEY] = true;
-
 	const bridge = new Bridge(pi);
 	bridge.loadConfig();
 	// First run has no cached agy model list: wait for it once (~6s) so the
@@ -156,9 +204,22 @@ export default async function (pi: ExtensionAPI) {
 	else void bridge.refreshAgy();
 	bridge.register("load");
 
-	pi.on("session_start", (_event, ctx) => {
+	pi.on("session_start", async (event, ctx) => {
+		bridge.cwd = ctx.cwd;
 		bridge.loadConfig(ctx);
 		bridge.register("session_start");
+		if (event.reason !== "startup" && event.reason !== "reload") await bridge.claude.cancel("Session changed");
+		if (event.reason === "new" || event.reason === "fork") bridge.reset(ctx);
+		else bridge.restore(ctx);
+	});
+	pi.on("message_end", (event) => {
+		const m = (event as { message?: { role?: string; provider?: string } }).message;
+		if (m?.role === "assistant" && m.provider === PROVIDER_ID) bridge.persist();
+	});
+	pi.on("agent_end", () => bridge.persist());
+	pi.on("session_shutdown", async () => {
+		bridge.persist();
+		await bridge.claude.cancel("Pi is shutting down");
 	});
 
 	pi.registerCommand("bridge", {
