@@ -13,9 +13,23 @@ export interface EngineConfig {
 	executable?: string;
 }
 
+/** `delegate_neon`: hands implementation work to agy's Gemini model. */
+export interface NeonConfig {
+	enabled: boolean;
+	/** Pi/agy catalog id, e.g. `gemini-4-neon`. */
+	model: string;
+	/** Thinking level when the call names none. */
+	effort: Effort;
+	/** Wall-clock limit per delegation in minutes; none by default. */
+	timeoutMin?: number;
+	/** Let Neon search the web and read URLs. */
+	web: boolean;
+}
+
 export interface BridgeConfig {
 	claude: EngineConfig & { fastMode: boolean };
 	agy: EngineConfig;
+	neon: NeonConfig;
 	/** Overrides Pi's thinking level for every request. */
 	forceEffort?: Effort;
 	/** Per-model override; keys are bare ids, `bridge/<id>` or `*`. Beats forceEffort. */
@@ -36,6 +50,7 @@ export function defaultConfig(): BridgeConfig {
 	return {
 		claude: { enabled: true, fastMode: false },
 		agy: { enabled: true },
+		neon: { enabled: true, model: "gemini-4-neon", effort: "high", web: false },
 		modelEffortOverrides: {},
 		debug: false,
 	};
@@ -64,6 +79,15 @@ export function mergeConfig(base: BridgeConfig, raw: unknown): BridgeConfig {
 		if (typeof e.enabled === "boolean") out[engine].enabled = e.enabled;
 		if (typeof e.executable === "string") out[engine].executable = e.executable.trim() || undefined;
 	}
+	const n = r.neon;
+	if (n && typeof n === "object") {
+		if (typeof n.enabled === "boolean") out.neon.enabled = n.enabled;
+		if (typeof n.model === "string" && n.model.trim()) out.neon.model = n.model.trim();
+		if (isEffort(n.effort)) out.neon.effort = n.effort;
+		if (n.timeoutMin === null) delete out.neon.timeoutMin;
+		else if (typeof n.timeoutMin === "number" && n.timeoutMin > 0) out.neon.timeoutMin = n.timeoutMin;
+		if (typeof n.web === "boolean") out.neon.web = n.web;
+	}
 	if (typeof r.claude?.fastMode === "boolean") out.claude.fastMode = r.claude.fastMode;
 	if (r.forceEffort === null || r.forceEffort === "none") delete out.forceEffort;
 	else if (isEffort(r.forceEffort)) out.forceEffort = r.forceEffort;
@@ -82,6 +106,10 @@ export function applyEnv(base: BridgeConfig, env: NodeJS.ProcessEnv): BridgeConf
 	if (agy !== undefined) out.agy.enabled = agy;
 	if (env.BRIDGE_CLAUDE_EXECUTABLE?.trim()) out.claude.executable = env.BRIDGE_CLAUDE_EXECUTABLE.trim();
 	if (env.BRIDGE_AGY_EXECUTABLE?.trim()) out.agy.executable = env.BRIDGE_AGY_EXECUTABLE.trim();
+	const neon = truthy(env.BRIDGE_NEON_ENABLED);
+	if (neon !== undefined) out.neon.enabled = neon;
+	const web = truthy(env.BRIDGE_NEON_WEB);
+	if (web !== undefined) out.neon.web = web;
 	const fast = truthy(env.BRIDGE_CLAUDE_FAST_MODE);
 	if (fast !== undefined) out.claude.fastMode = fast;
 	if (isEffort(env.BRIDGE_FORCE_EFFORT)) out.forceEffort = env.BRIDGE_FORCE_EFFORT;

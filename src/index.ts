@@ -1,4 +1,5 @@
-// pi-bridge: one Pi provider (`bridge`) over the logged-in claude and agy CLIs.
+// pi-bridge: a Pi provider (`bridge`) over the logged-in claude CLI, plus the
+// `delegate_neon` tool that hands implementation work to agy.
 import { type AssistantMessageEventStream, createProvider, type Model, type SimpleStreamOptions, type TranscriptContext } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { join } from "node:path";
@@ -7,7 +8,8 @@ import { claudeAuthStatus, hasClaudeCredentials, resolveExecutable, runVersion }
 import { type BridgeConfig, type ConfigSource, loadConfig, piAgentDir } from "./config.ts";
 import { debug, setDebug } from "./debug.ts";
 import { ClaudeEngine } from "./claude/engine.ts";
-import { agyModels, BRIDGE_API, claudeModels, engineFor, PROVIDER_ID } from "./models.ts";
+import { BRIDGE_API, claudeModels, PROVIDER_ID } from "./models.ts";
+import { registerNeonTool } from "./neon/tool.ts";
 import type { EngineSession } from "./session-plan.ts";
 import { errorStream } from "./stream-util.ts";
 
@@ -71,17 +73,13 @@ export class Bridge {
 		return !!this.claudeExe && hasClaudeCredentials();
 	}
 
-	agyReady(): boolean {
-		return !!this.agyExe && this.agyStatus.state !== "signed-out" && !!this.agyAvailable?.length;
-	}
-
 	models() {
-		return [...(this.claudeReady() ? claudeModels() : []), ...(this.agyReady() ? agyModels(this.agyAvailable!) : [])];
+		return this.claudeReady() ? claudeModels() : [];
 	}
 
 	register(trigger: string): void {
 		const models = this.models().map((m) => ({ ...m, api: BRIDGE_API, baseUrl: BRIDGE_API, provider: PROVIDER_ID }));
-		const source = [this.claudeReady() && "Claude Code login", this.agyReady() && "Antigravity login"].filter(Boolean).join(" + ") || undefined;
+		const source = this.claudeReady() ? "Claude Code login" : undefined;
 		const streamSimple = (model: Model<any>, context: TranscriptContext, options?: SimpleStreamOptions) => this.stream(model, context, options);
 		const provider = createProvider({
 			id: PROVIDER_ID,
@@ -89,7 +87,7 @@ export class Bridge {
 			baseUrl: BRIDGE_API,
 			auth: {
 				apiKey: {
-					name: "Claude Code / Antigravity CLI login",
+					name: "Claude Code CLI login",
 					check: async () => (source ? { type: "api_key" as const, source } : undefined),
 					resolve: async () => (source ? { auth: { apiKey: "not-used" }, source } : undefined),
 				},
@@ -101,14 +99,19 @@ export class Bridge {
 		debug("register", trigger, models.map((m) => m.id));
 	}
 
-	/** Refresh the agy model list in the background; re-registers when it changes. */
+	/** agy's model list, fetched on first use. */
+	async agyModelList(): Promise<AgyModel[] | undefined> {
+		if (!this.agyAvailable) await this.refreshAgy();
+		return this.agyAvailable;
+	}
+
+	/** Refresh the agy model list in the background. */
 	refreshAgy(): Promise<void> {
 		if (!this.agyExe) return Promise.resolve();
 		this.refreshing ??= fetchAgyModels(this.agyExe)
 			.then((result) => {
 				if (result.ok) {
 					const fetchedAt = Date.now();
-					const changed = JSON.stringify(result.models) !== JSON.stringify(this.agyAvailable);
 					this.agyAvailable = result.models;
 					this.agyStatus = { state: "ok", fetchedAt };
 					try {
@@ -116,12 +119,7 @@ export class Bridge {
 					} catch (err) {
 						debug("agy cache write failed", String(err));
 					}
-					if (changed) this.register("agy-refresh");
-				} else {
-					const wasReady = this.agyReady();
-					this.agyStatus = result.signedOut ? { state: "signed-out" } : { state: "error", error: result.error };
-					if (wasReady !== this.agyReady()) this.register("agy-refresh");
-				}
+				} else this.agyStatus = result.signedOut ? { state: "signed-out" } : { state: "error", error: result.error };
 			})
 			.finally(() => {
 				this.refreshing = undefined;
@@ -130,9 +128,8 @@ export class Bridge {
 	}
 
 	stream(model: Model<any>, context: TranscriptContext, options?: SimpleStreamOptions): AssistantMessageEventStream {
-		const engine = engineFor(model.id);
-		if (engine === "claude") return this.claude.stream(model, context, options);
-		return errorStream(model, `pi-bridge: the ${engine} engine is not implemented yet.`);
+		if (model.id.startsWith("claude-")) return this.claude.stream(model, context, options);
+		return errorStream(model, `pi-bridge: ${model.id} is not served by the bridge provider.`);
 	}
 
 	/** Restore engine sessions from the latest bridge entry on the current branch. */
@@ -182,14 +179,24 @@ export class Bridge {
 
 		const a = this.config.agy;
 		if (!a.enabled) lines.push("agy: disabled");
-		else if (!this.agyExe) lines.push(`agy: executable not found${a.executable ? ` (${a.executable})` : " on PATH"}`);
+		else if (!this.agyExe) lines.push(`agy: executable not found${a.executable ? ` (${a.executable})` : " on PATH"}; delegate_neon unavailable`);
 		else {
 			const version = await runVersion(this.agyExe);
 			const s = this.agyStatus;
 			const state =
 				s.state === "ok" ? `models fetched ${new Date(s.fetchedAt).toLocaleString()}` : s.state === "signed-out" ? "not signed in" : s.state === "error" ? `model list failed: ${s.error}` : "model list not fetched yet";
-			const ids = this.agyReady() ? agyModels(this.agyAvailable!).map((m) => m.id) : [];
-			lines.push(`agy: ${this.agyExe} ${version ?? "(version unknown)"}, ${state}, ${ids.length} models${ids.length ? ` (${ids.join(", ")})` : ""}`);
+			lines.push(`agy: ${this.agyExe} ${version ?? "(version unknown)"}, ${state}`);
+			const n = this.config.neon;
+			const model = this.agyAvailable?.find((m) => m.id === n.model);
+			lines.push(
+				!n.enabled
+					? "delegate_neon: disabled (neon.enabled)"
+					: this.agyStatus.state === "signed-out"
+						? "delegate_neon: unavailable, agy is not signed in"
+						: this.agyAvailable && !model
+							? `delegate_neon: unavailable, agy does not offer ${n.model}`
+							: `delegate_neon: ${n.model}, effort ${n.effort}, web ${n.web ? "on" : "off"}, ${n.timeoutMin ? `limit ${n.timeoutMin} min` : "no time limit"}`,
+			);
 		}
 		return lines.join("\n");
 	}
@@ -198,11 +205,14 @@ export class Bridge {
 export default async function (pi: ExtensionAPI) {
 	const bridge = new Bridge(pi);
 	bridge.loadConfig();
-	// First run has no cached agy model list: wait for it once (~6s) so the
-	// Gemini models are there at startup. Later runs refresh in the background.
-	if (bridge.agyExe && !bridge.agyAvailable) await bridge.refreshAgy();
-	else void bridge.refreshAgy();
+	void bridge.refreshAgy();
 	bridge.register("load");
+	registerNeonTool(pi, {
+		config: () => bridge.config,
+		executable: () => bridge.agyExe,
+		models: () => bridge.agyModelList(),
+		cwd: () => bridge.cwd,
+	});
 
 	pi.on("session_start", async (event, ctx) => {
 		bridge.cwd = ctx.cwd;
@@ -223,7 +233,7 @@ export default async function (pi: ExtensionAPI) {
 	});
 
 	pi.registerCommand("bridge", {
-		description: "pi-bridge status (`/bridge refresh` re-reads the agy model list)",
+		description: "pi-bridge status (`/bridge refresh` re-reads config and the agy model list)",
 		getArgumentCompletions: (prefix) => ["refresh"].filter((s) => s.startsWith(prefix)).map((value) => ({ value, label: value })),
 		handler: async (args, ctx) => {
 			if (args.trim() === "refresh") {

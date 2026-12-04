@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { agyModelName, parseAgyModels } from "../src/agy-models.ts";
-import { agyModels, claudeModels, engineFor } from "../src/models.ts";
+import { claudeModels } from "../src/models.ts";
 
 // Captured from `agy models` (agy 1.5.22, 2026-12-04).
 const AGY_MODELS_OUTPUT = `gemini-4-neon-high\tGemini 4 Neon (High)
@@ -39,24 +39,8 @@ test("agyModelName picks the exact or nearest level", () => {
 	assert.equal(agyModelName(carbon, undefined), "Gemini 4 Carbon (Medium)");
 });
 
-test("agyModels keeps only Gemini ids Pi's google catalog knows, with agy's levels", () => {
-	const models = agyModels(parseAgyModels(AGY_MODELS_OUTPUT));
-	assert.deepEqual(models.map((m) => m.id), ["gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen"]);
-	const carbon = models.find((m) => m.id === "gemini-4-carbon")!;
-	assert.equal(carbon.thinkingLevelMap?.xhigh, null);
-	assert.equal(carbon.thinkingLevelMap?.high, "high");
-	assert.equal(carbon.thinkingLevelMap?.off, null);
-	assert.ok(carbon.contextWindow > 0);
-	assert.equal(carbon.cost.input, 0);
-});
-
 test("claudeModels mirror Pi's anthropic catalog at zero cost", () => {
 	const models = claudeModels();
 	assert.ok(models.some((m) => m.id === "claude-opus-5-5"));
 	assert.ok(models.every((m) => m.cost.output === 0));
-});
-
-test("engineFor routes by id prefix", () => {
-	assert.equal(engineFor("claude-sonnet-5-5"), "claude");
-	assert.equal(engineFor("gemini-4-neon"), "agy");
 });

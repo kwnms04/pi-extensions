@@ -1,5 +1,7 @@
 # pi-bridge 설계
 
+> **2026-12-04 변경:** agy를 Pi 모델로 쓰는 부분(아래 표의 agy 관련 행, 중계 서버, 소켓, `mcp_config.json` 등록, 제한 에이전트)은 폐기되어 코드에서 제거됐다. Antigravity가 Pi 프롬프트를 429로 거부하기 때문이다. `bridge` provider는 Claude 전용이고, agy는 `delegate_neon` 도구로만 쓴다. 현행 설계는 [specs/neon-delegation.md](specs/neon-delegation.md)를 따른다. 실제 agy 격리 점검은 `npm run check:neon`.
+
 Pi의 provider로 Claude(로그인된 `claude` CLI)와 Antigravity(로그인된 `agy` CLI)를 함께 제공한다.
 두 CLI는 모델 호출 통로로만 쓰며, CLI 자체 도구는 하나도 노출하지 않는다. 모델이 보는 도구는 Pi 도구뿐이다.
 브리지는 OAuth 토큰을 직접 다루지 않는다. 개인용(`"private": true`, `pi install <로컬 경로>`).

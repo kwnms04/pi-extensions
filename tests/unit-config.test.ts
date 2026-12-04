@@ -50,3 +50,15 @@ test("resolveEffort precedence: model > bridge/model > * > force > pi", () => {
 	assert.equal(resolveEffort({ ...c, modelEffortOverrides: {} }, "x", "high"), "low");
 	assert.equal(resolveEffort(defaultConfig(), "x", "high"), "high");
 });
+
+test("neon section: defaults, overrides, and ignored bad values", () => {
+	const d = defaultConfig().neon;
+	assert.deepEqual(d, { enabled: true, model: "gemini-4-neon", effort: "high", web: false });
+	const c = mergeConfig(defaultConfig(), { neon: { model: " gemini-4-carbon ", effort: "max2", timeoutMin: 30, web: true } });
+	assert.equal(c.neon.model, "gemini-4-carbon");
+	assert.equal(c.neon.effort, "high");
+	assert.equal(c.neon.timeoutMin, 30);
+	assert.equal(c.neon.web, true);
+	assert.equal(mergeConfig(c, { neon: { timeoutMin: null } }).neon.timeoutMin, undefined);
+	assert.equal(applyEnv(c, { BRIDGE_NEON_ENABLED: "0" }).neon.enabled, false);
+});
