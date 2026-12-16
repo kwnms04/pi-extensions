@@ -1,0 +1,64 @@
+# pi-extensions
+
+개인용 Pi 코딩 에이전트(`pi-coding-agent`) 익스텐션 모노레포입니다.
+
+각 익스텐션은 `packages/<이름>` 아래에 독립된 npm 워크스페이스 패키지로 격리되어 있으며, 자체 `package.json`(런타임 의존성, `pi.extensions`), 설정 파일, 슬래시 명령, 번들(`bundle/index.js`), 테스트, 문서를 가집니다.
+
+## 패키지 목록
+
+| 패키지 | 경로 | 설정 / 명령 | 설명 |
+|---|---|---|---|
+| `claude-bridge` | [packages/claude-bridge](packages/claude-bridge/README.md) | `claude-bridge.json` / `/bridge` | 로그인된 `claude` CLI 기반 Pi 프로바이더(`bridge`) |
+| `delegate-neon` | [packages/delegate-neon](packages/delegate-neon/README.md) | `neon.json` / `/neon` | `agy`의 Gemini 4 Neon 위임 엔진(격리 실행 + Pi 도구 브리지)과 `agy` 연동 설치 명령. 도구는 등록하지 않음 |
+| `subagent` | [packages/subagent](packages/subagent/README.md) | `.pi/agents/*.md` / `/subagents` | `delegate-neon` 엔진 기반 서브에이전트 단일·병렬 실행 도구(`subagent`, 내장 `neon` 에이전트 포함) |
+
+## 요구 사항
+
+- Node.js `>= 22.19.0`
+- Pi (`@earendil-works/pi-coding-agent`)
+
+## 설치 및 빌드
+
+루트에서 의존성을 설치하고 전체 또는 특정 패키지를 빌드합니다.
+
+```bash
+npm install
+npm run build                          # 모든 패키지 빌드
+npm run build -w claude-bridge         # 특정 패키지 빌드
+npm run build -w delegate-neon
+npm run build -w subagent
+```
+
+Pi에는 루트 경로로 **전체 일괄 설치**하거나, 필요한 패키지 경로만 골라 **개별 설치**할 수 있습니다(중복 방지를 위해 둘 중 한 방식만 사용).
+
+```bash
+# 전체 일괄 설치 (packages/*/bundle/index.js 자동 로드)
+pi install /path/to/pi-extension
+
+# 또는 필요한 패키지만 개별 설치
+pi install /path/to/pi-extension/packages/claude-bridge
+pi install /path/to/pi-extension/packages/delegate-neon
+pi install /path/to/pi-extension/packages/subagent
+```
+
+## 테스트
+
+```bash
+npm test                               # 전체 타입 검사 + 단위 테스트
+npm test -w claude-bridge              # 특정 패키지 테스트
+npm test -w delegate-neon
+npm test -w subagent
+npm run check:neon                     # delegate-neon 실제 agy CLI 격리 점검
+```
+
+## 새 익스텐션 추가 방법
+
+1. `packages/<새-익스텐션>` 디렉터리를 만들고 `package.json`, `tsconfig.json`, `src/index.ts`를 추가합니다.
+   - `package.json`에 `"type": "module"`, `"private": true`, `"pi": { "extensions": ["./bundle/index.js"] }`와 해당 익스텐션 전용 `dependencies`, `build`/`test` 스크립트를 정의합니다.
+   - `tsconfig.json`은 `{ "extends": "../../tsconfig.base.json", "include": ["src", "tests"] }`로 공통 설정을 상속합니다.
+2. 루트에서 `npm install`을 실행해 워크스페이스를 연결합니다.
+3. `npm run build -w <새-익스텐션>`을 실행합니다. 루트로 일괄 설치한 경우 바로 자동 인식되며, 개별 설치를 쓰는 경우 `pi install /path/to/pi-extension/packages/<새-익스텐션>`으로 등록합니다.
+
+## 라이선스
+
+MIT

@@ -8,6 +8,5 @@
     "skipLibCheck": true,
     "allowImportingTsExtensions": true,
     "types": ["node"]
-  },
-  "include": ["src", "tests", "scripts"]
+  }
 }
