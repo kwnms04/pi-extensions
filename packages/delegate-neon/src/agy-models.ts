@@ -2,11 +2,12 @@
 // e.g. `gemini-4-neon-high\tGemini 4 Neon (High)`. The slug minus its effort
 // suffix is the Pi catalog id (`gemini-4-neon`); `--model` takes the display name.
 import { execFile } from "node:child_process";
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { readFileSync } from "node:fs";
+import { writeAtomic } from "./agent-file.ts";
+import { EFFORTS, type Effort } from "./config.ts";
 
-export const AGY_EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const;
-export type AgyEffort = (typeof AGY_EFFORTS)[number];
+export const AGY_EFFORTS = EFFORTS;
+export type AgyEffort = Effort;
 
 export interface AgyModel {
 	/** Pi catalog id, e.g. `gemini-4-neon`. */
@@ -74,8 +75,5 @@ export function readAgyModelsCache(path: string): AgyModelsCache | undefined {
 }
 
 export function writeAgyModelsCache(path: string, cache: AgyModelsCache): void {
-	mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-	const tmp = `${path}.${process.pid}.tmp`;
-	writeFileSync(tmp, JSON.stringify(cache), { mode: 0o600 });
-	renameSync(tmp, path);
+	writeAtomic(path, JSON.stringify(cache));
 }

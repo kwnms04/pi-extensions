@@ -1,0 +1,31 @@
+{
+  "name": "delegate-neon",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Neon delegation engine (isolated agy + Pi tool bridge) for the `subagent` tool, plus `/neon` install/status.",
+  "type": "module",
+  "license": "MIT",
+  "exports": {
+    "./engine": "./src/engine.ts",
+    "./package.json": "./package.json"
+  },
+  "pi": {
+    "extensions": [
+      "./bundle/index.js"
+    ]
+  },
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "scripts": {
+    "build": "esbuild src/index.ts --bundle --platform=node --format=esm --target=node22 --outfile=bundle/index.js --external:@earendil-works/pi-ai --external:@earendil-works/pi-coding-agent && esbuild src/mcp-shim.ts --bundle --platform=node --format=esm --target=node22 --outfile=bundle/mcp-shim.js",
+    "typecheck": "tsc --noEmit",
+    "test:unit": "node --import tsx --test tests/unit-*.test.ts",
+    "test": "npm run typecheck && npm run test:unit",
+    "check:neon": "node --import tsx scripts/check-neon.ts"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*"
+  }
+}
