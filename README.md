@@ -23,7 +23,7 @@ Git 원격 저장소에서 바로 설치하면 별도 빌드 없이 `packages/*/
 
 ```bash
 # Git SSH로 전체 일괄 설치 (private 저장소는 ssh-agent에 키 등록 필요)
-pi install git@github.com:kwnms04/pi-extensions.git
+pi install ssh://git@github.com/kwnms04/pi-extensions.git
 
 # 업데이트
 pi update

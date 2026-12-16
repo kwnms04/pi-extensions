@@ -16,7 +16,7 @@
 
 ```bash
 # 전체 모노레포 Git 설치 (권장)
-pi install git@github.com:kwnms04/pi-extensions.git
+pi install ssh://git@github.com/kwnms04/pi-extensions.git
 
 # 또는 로컬 클론에서 개별 설치
 npm install
