@@ -1,4 +1,4 @@
-// Locating the claude / agy executables and checking that they look usable.
+// Locating the claude executable and checking that it looks usable.
 // Never reads credential contents: login presence is existence-only.
 import { execFile } from "node:child_process";
 import { accessSync, constants, existsSync, readFileSync } from "node:fs";
@@ -53,7 +53,7 @@ export function hasClaudeCredentials(env: NodeJS.ProcessEnv = process.env, platf
 
 export function runVersion(executable: string, timeoutMs = 10_000): Promise<string | undefined> {
 	return new Promise((resolve) => {
-		execFile(executable, ["--version"], { timeout: timeoutMs, env: { ...process.env, AGY_CLI_DISABLE_AUTO_UPDATE: "true" } }, (err, stdout) => {
+		execFile(executable, ["--version"], { timeout: timeoutMs }, (err, stdout) => {
 			resolve(err ? undefined : stdout.trim().split("\n")[0]);
 		});
 	});

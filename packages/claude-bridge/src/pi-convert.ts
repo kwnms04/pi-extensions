@@ -9,12 +9,13 @@ export function conversation(messages: readonly { role: string }[]): Conversatio
 	return messages.filter((m) => m.role === "user" || m.role === "assistant" || m.role === "toolResult") as ConversationMessage[];
 }
 
-/** Stable identity of a message prefix. Pi deep-copies messages per call, so compare by role + timestamp + content size. */
+/** Stable identity of a message prefix. Pi deep-copies messages per call, so hash role + timestamp + serialized content. */
 export function fingerprint(messages: readonly ConversationMessage[]): string {
 	const h = createHash("sha256");
 	for (const m of messages) {
-		const size = JSON.stringify(m.content).length;
-		h.update(`${m.role}:${m.timestamp}:${size}|`);
+		h.update(`${m.role}:${m.timestamp}:`);
+		h.update(JSON.stringify(m.content));
+		h.update("|");
 	}
 	return h.digest("hex").slice(0, 32);
 }

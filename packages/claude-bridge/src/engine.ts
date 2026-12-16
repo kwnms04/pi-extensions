@@ -1,17 +1,17 @@
 // Claude engine: one Agent SDK query() per Pi user turn, Pi's tools served by
 // an in-process MCP server, tool round trips matched by claudecode/toolUseId.
-import { type Options, query, type Query, type SDKMessage, type SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
+import { type ModelInfo, type Options, query, type Query, type SDKMessage, type SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 import type { AssistantMessageEventStream, Model, SimpleStreamOptions, Tool, TranscriptContext, UserMessage } from "@earendil-works/pi-ai";
 import { getCurrentSystemPrompt, getCurrentTools } from "@earendil-works/pi-ai";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { randomUUID } from "node:crypto";
-import { type BridgeConfig, resolveEffort } from "../config.ts";
-import { debug } from "../debug.ts";
-import { type ConversationMessage, conversation, fingerprint, type McpToolResult, mcpError, toMcpResult, toolInputSchema, trailingInput, transcriptText, userBlocks } from "../pi-convert.ts";
-import { type EngineSession, planTurn } from "../session-plan.ts";
-import { TurnWriter } from "../turn-writer.ts";
-import { AsyncQueue } from "../async-queue.ts";
+import { type BridgeConfig, EFFORTS, resolveEffort } from "./config.ts";
+import { debug } from "./debug.ts";
+import { type ConversationMessage, conversation, fingerprint, type McpToolResult, mcpError, toMcpResult, toolInputSchema, trailingInput, transcriptText, userBlocks } from "./pi-convert.ts";
+import { type EngineSession, planTurn } from "./session-plan.ts";
+import { TurnWriter } from "./turn-writer.ts";
+import { AsyncQueue } from "./async-queue.ts";
 
 export const MCP_SERVER = "bridge";
 const TOOL_PREFIX = `mcp__${MCP_SERVER}__`;
@@ -58,6 +58,7 @@ interface ActiveQuery {
 	stderr: string[];
 	ended: Promise<void>;
 	interrupted: boolean;
+	violated: boolean;
 }
 
 export class ClaudeEngine {
@@ -160,7 +161,7 @@ export class ClaudeEngine {
 				DISABLE_AUTO_COMPACT: "1",
 				CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
 			},
-			settings: { env: { ENABLE_CLAUDEAI_MCP_SERVERS: "0" }, ...(config.claude.fastMode ? { fastMode: true } : {}) } as Options["settings"],
+			settings: { env: { ENABLE_CLAUDEAI_MCP_SERVERS: "0" }, ...(config.fastMode ? { fastMode: true } : {}) } as Options["settings"],
 			...(effort ? { effort: effort as Options["effort"], extraArgs: { "thinking-display": "summarized" } } : {}),
 			...(resume ? { resume } : {}),
 			stderr: (data) => {
@@ -174,7 +175,7 @@ export class ClaudeEngine {
 		let endedResolve!: () => void;
 		active = {
 			q, input, model, out: writer, waiting: new Map(), results: new Map(), forwarded: new Set(), piMessages: msgs,
-			assistantIds: [], toolCallIds: [], stderr: [], interrupted: false,
+			assistantIds: [], toolCallIds: [], stderr: [], interrupted: false, violated: false,
 			ended: new Promise<void>((r) => (endedResolve = r)),
 		};
 		this.active = active;
@@ -323,7 +324,7 @@ export class ClaudeEngine {
 				if (active.interrupted) out.fail("aborted", "Aborted");
 				else out.fail("error", resultError ? `Claude Code: ${resultError}` : `Claude Code exited unexpectedly.${tail(active.stderr)}`);
 			}
-			if (active.sessionId) this.recordSession(active);
+			if (active.sessionId && !active.violated && (!resultError || active.assistantIds.length > 0)) this.recordSession(active);
 			// A resume target that no longer exists: drop it so the next turn replays history instead.
 			if (resume && resultError && /no conversation found|session.*not found/i.test(resultError)) {
 				this.session = undefined;
@@ -346,6 +347,7 @@ export class ClaudeEngine {
 
 	private async violation(active: ActiveQuery, message: string): Promise<void> {
 		debug("claude isolation violation", message);
+		active.violated = true;
 		active.out?.fail("error", `pi-bridge stopped the turn: ${message}`);
 		active.out = null;
 		await this.interrupt(active, message);
@@ -412,6 +414,60 @@ export function toAnthropicBlocks(users: UserMessage[]): Exclude<SDKUserMessage[
 export function claudeEffort(config: BridgeConfig, model: Model<any>, reasoning: string | undefined): string | undefined {
 	const map = model.thinkingLevelMap as Record<string, string | null | undefined> | undefined;
 	// A null entry marks the level unsupported by this model: send no effort.
-	const mapped = !reasoning || reasoning === "off" ? undefined : map && reasoning in map ? (map[reasoning] ?? undefined) : reasoning;
+	const raw = !reasoning || reasoning === "off" ? undefined : map && reasoning in map ? (map[reasoning] ?? undefined) : reasoning;
+	const mapped = raw && (EFFORTS as readonly string[]).includes(raw) ? raw : undefined;
 	return resolveEffort(config, model.id, mapped);
+}
+
+export interface ProbeModelsOptions {
+	executable: string;
+	cwd: string;
+	signal?: AbortSignal;
+	timeoutMs?: number;
+	/** Test seam. */
+	query?: typeof query;
+}
+
+const MODEL_PROBE_TIMEOUT_MS = 3_000;
+
+/** Query the logged-in Claude Code account's supported models without sending a turn. */
+export async function probeClaudeModels(opts: ProbeModelsOptions): Promise<ModelInfo[]> {
+	opts.signal?.throwIfAborted();
+	const controller = new AbortController();
+	const onAbort = () => controller.abort(opts.signal?.reason ?? new Error("Aborted"));
+	opts.signal?.addEventListener("abort", onAbort, { once: true });
+	const timer = setTimeout(() => controller.abort(new Error("Claude model probe timed out")), opts.timeoutMs ?? MODEL_PROBE_TIMEOUT_MS);
+	timer.unref?.();
+	const cancelled = new Promise<never>((_, reject) => {
+		controller.signal.addEventListener("abort", () => reject(controller.signal.reason), { once: true });
+	});
+	let probe: Query | undefined;
+	try {
+		probe = (opts.query ?? query)({
+			// An empty input stream initializes the control channel without running a model turn.
+			prompt: (async function* () {})(),
+			options: {
+				cwd: opts.cwd,
+				pathToClaudeCodeExecutable: opts.executable,
+				abortController: controller,
+				tools: [],
+				strictMcpConfig: true,
+				settingSources: [],
+				persistSession: false,
+				settings: { disableAllHooks: true, env: { ENABLE_CLAUDEAI_MCP_SERVERS: "0" } } as Options["settings"],
+				env: {
+					...(process.env as Record<string, string>),
+					ENABLE_CLAUDEAI_MCP_SERVERS: "0",
+					CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+				},
+			},
+		});
+		const supported = probe.supportedModels();
+		supported.catch(() => {});
+		return await Promise.race([supported, cancelled]);
+	} finally {
+		clearTimeout(timer);
+		opts.signal?.removeEventListener("abort", onAbort);
+		probe?.close();
+	}
 }

@@ -1,0 +1,230 @@
+// Drives ClaudeEngine with a fake Agent SDK query() that talks to the bridge's
+// real in-process MCP server through an MCP client.
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import type { AssistantMessage, AssistantMessageEvent, Model, TranscriptContext } from "@earendil-works/pi-ai";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { claudeEffort, ClaudeEngine } from "../src/engine.ts";
+import { defaultConfig } from "../src/config.ts";
+import type { EngineSession } from "../src/session-plan.ts";
+import { TurnWriter } from "../src/turn-writer.ts";
+
+const model = { id: "claude-haiku-4-5", name: "Haiku", api: "pi-bridge", provider: "bridge", baseUrl: "", reasoning: true, input: ["text"], cost: {} as any, contextWindow: 1, maxTokens: 1 } as Model<any>;
+const tools = [{ name: "read", description: "Read a file", parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] } }];
+
+function context(messages: any[]): TranscriptContext {
+	return { messages: [{ role: "system", content: "SYS", toolsAdded: tools }, ...messages] } as TranscriptContext;
+}
+
+async function collect(stream: AsyncIterable<AssistantMessageEvent>): Promise<{ types: string[]; final: AssistantMessage }> {
+	const types: string[] = [];
+	let final!: AssistantMessage;
+	for await (const e of stream) {
+		types.push(e.type);
+		if (e.type === "done") final = e.message;
+		if (e.type === "error") final = e.error;
+	}
+	return { types, final };
+}
+
+const se = (event: any) => ({ type: "stream_event", event, parent_tool_use_id: null });
+
+/** Fake query(): first message calls `read`, second answers with the tool's text. */
+function fakeQuery(calls: { options: any; prompts: any[] }[]) {
+	return ({ prompt, options }: any) => {
+		const record = { options, prompts: [] as any[] };
+		calls.push(record);
+		let activeClient: Client | undefined;
+		const gen = (async function* () {
+			const it = (prompt as AsyncIterable<any>)[Symbol.asyncIterator]();
+			record.prompts.push((await it.next()).value);
+			const [ct, st] = InMemoryTransport.createLinkedPair();
+			await options.mcpServers.bridge.instance.connect(st);
+			const client = new Client({ name: "fake-cc", version: "1" });
+			activeClient = client;
+			await client.connect(ct);
+			const listed = await client.listTools();
+			yield { type: "system", subtype: "init", session_id: "sess-1", tools: listed.tools.map((t: any) => `mcp__bridge__${t.name}`) };
+			yield se({ type: "message_start", message: { id: "msg_1", usage: { input_tokens: 10, output_tokens: 0 } } });
+			yield se({ type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "toolu_1", name: "mcp__bridge__read", input: {} } });
+			yield se({ type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: '{"path":' } });
+			yield se({ type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: '"a.txt"}' } });
+			yield se({ type: "content_block_stop", index: 0 });
+			yield se({ type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { output_tokens: 5 } });
+			yield se({ type: "message_stop" });
+			const res: any = await client.callTool({ name: "read", arguments: { path: "a.txt" }, _meta: { "claudecode/toolUseId": "toolu_1" } });
+			yield se({ type: "message_start", message: { id: "msg_2", usage: { input_tokens: 20, output_tokens: 0 } } });
+			yield se({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } });
+			yield se({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: `file says ${res.content[0].text}` } });
+			yield se({ type: "content_block_stop", index: 0 });
+			yield se({ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 7 } });
+			yield se({ type: "message_stop" });
+			yield { type: "result", subtype: "success", is_error: false, result: "done" };
+			await client.close();
+		})();
+		return Object.assign(gen, {
+			interrupt: async () => {
+				await activeClient?.close().catch(() => {});
+			},
+		});
+	};
+}
+
+test("tool round trip through the in-process MCP server, then resume", async () => {
+	const calls: { options: any; prompts: any[] }[] = [];
+	const sessions: (EngineSession | undefined)[] = [];
+	const engine = new ClaudeEngine({ config: defaultConfig, executable: () => "/bin/claude", cwd: () => "/tmp", onSession: (s) => sessions.push(s), query: fakeQuery(calls) as any });
+
+	const u1 = { role: "user", content: "read a.txt", timestamp: 1 };
+	const first = await collect(engine.stream(model, context([u1])));
+	assert.equal(first.final.stopReason, "toolUse");
+	const call = first.final.content.find((b) => b.type === "toolCall") as any;
+	assert.deepEqual([call.id, call.name, call.arguments], ["toolu_1", "read", { path: "a.txt" }]);
+	assert.equal(first.final.responseId, "msg_1");
+
+	const opts = calls[0].options;
+	assert.deepEqual(opts.tools, []);
+	assert.equal(opts.permissionMode, "dontAsk");
+	assert.deepEqual(opts.allowedTools, ["mcp__bridge__*"]);
+	assert.deepEqual(opts.settingSources, []);
+	assert.equal(opts.systemPrompt, "SYS");
+	assert.equal(opts.resume, undefined);
+
+	const toolResult = { role: "toolResult", toolCallId: "toolu_1", toolName: "read", content: [{ type: "text", text: "HELLO" }], isError: false, timestamp: 3 };
+	const second = await collect(engine.stream(model, context([u1, first.final, toolResult])));
+	assert.equal(second.final.stopReason, "stop");
+	assert.equal((second.final.content[0] as any).text, "file says HELLO");
+	assert.equal(second.final.usage.output, 7);
+
+	await new Promise((r) => setTimeout(r, 10));
+	const session = engine.session!;
+	assert.equal(session.sessionId, "sess-1");
+	assert.equal(session.cursor, 3);
+	assert.deepEqual(session.toolCallIds, ["toolu_1"]);
+	assert.ok(sessions.length > 0);
+
+	// Next user turn resumes the same Claude session with only the new message.
+	const u2 = { role: "user", content: "thanks", timestamp: 5 };
+	const third = engine.stream(model, context([u1, first.final, toolResult, second.final, u2]));
+	await collect(third);
+	assert.equal(calls[1].options.resume, "sess-1");
+	assert.deepEqual(calls[1].prompts[0].message.content, [{ type: "text", text: "thanks" }]);
+	await engine.cancel("test done");
+});
+
+test("a non-Pi tool in init stops the turn and does not persist the session", async () => {
+	const sessions: (EngineSession | undefined)[] = [];
+	const engine = new ClaudeEngine({
+		config: defaultConfig, executable: () => "/bin/claude", cwd: () => "/tmp", onSession: (s) => sessions.push(s),
+		query: (() => Object.assign((async function* () {
+			yield { type: "system", subtype: "init", session_id: "s-bad", tools: ["Bash", "mcp__bridge__read"] };
+		})(), { interrupt: async () => {} })) as any,
+	});
+	const r = await collect(engine.stream(model, context([{ role: "user", content: "hi", timestamp: 1 }])));
+	assert.equal(r.final.stopReason, "error");
+	assert.match(r.final.errorMessage ?? "", /non-Pi tools: Bash/);
+	assert.equal(engine.session, undefined);
+	assert.equal(sessions.length, 0);
+});
+
+test("an initial error without assistant output does not persist the session", async () => {
+	const engine = new ClaudeEngine({
+		config: defaultConfig, executable: () => "/bin/claude", cwd: () => "/tmp", onSession: () => {},
+		query: (() => Object.assign((async function* () {
+			yield { type: "system", subtype: "init", session_id: "s-err", tools: ["mcp__bridge__read"] };
+			yield { type: "result", subtype: "error_during_execution", is_error: true, errors: ["rate limited"] };
+		})(), { interrupt: async () => {} })) as any,
+	});
+	const r = await collect(engine.stream(model, context([{ role: "user", content: "hi", timestamp: 1 }])));
+	assert.equal(r.final.stopReason, "error");
+	assert.equal(engine.session, undefined);
+});
+
+test("claudeEffort drops unsupported levels like minimal when thinkingLevelMap omits them", () => {
+	const opus46 = { ...model, id: "claude-opus-4-6", thinkingLevelMap: { max: "max" } } as Model<any>;
+	assert.equal(claudeEffort(defaultConfig(), opus46, "minimal"), undefined);
+	assert.equal(claudeEffort(defaultConfig(), opus46, "high"), "high");
+	assert.equal(claudeEffort(defaultConfig(), opus46, "off"), undefined);
+});
+
+test("runOneShot streams assistant text and surfaces errors without touching session", async () => {
+	const engine = new ClaudeEngine({
+		config: defaultConfig, executable: () => "/bin/claude", cwd: () => "/tmp", onSession: () => {},
+		query: (() => (async function* () {
+			yield { type: "assistant", parent_tool_use_id: null, message: { content: [{ type: "text", text: "summary ok" }] } };
+			yield { type: "result", subtype: "success", is_error: false };
+		})()) as any,
+	});
+	const ok = await collect(engine.stream(model, context([{ role: "user", content: "summarize", timestamp: 1 }]), { cacheRetention: "none" }));
+	assert.equal(ok.final.stopReason, "stop");
+	assert.equal((ok.final.content[0] as any).text, "summary ok");
+	assert.equal(engine.session, undefined);
+
+	const failing = new ClaudeEngine({
+		config: defaultConfig, executable: () => "/bin/claude", cwd: () => "/tmp", onSession: () => {},
+		query: (() => (async function* () {
+			yield { type: "result", subtype: "error_max_turns", is_error: true };
+		})()) as any,
+	});
+	const err = await collect(failing.stream(model, context([{ role: "user", content: "summarize", timestamp: 1 }]), { disableContinuation: true }));
+	assert.equal(err.final.stopReason, "error");
+	assert.match(err.final.errorMessage ?? "", /error_max_turns/);
+});
+
+test("continueQuery pushes steering user messages alongside tool results", async () => {
+	const receivedPrompts: any[] = [];
+	const engine = new ClaudeEngine({
+		config: defaultConfig, executable: () => "/bin/claude", cwd: () => "/tmp", onSession: () => {},
+		query: (({ prompt, options }: any) => {
+			let client: Client | undefined;
+			const gen = (async function* () {
+				const it = (prompt as AsyncIterable<any>)[Symbol.asyncIterator]();
+				receivedPrompts.push((await it.next()).value);
+				const [ct, st] = InMemoryTransport.createLinkedPair();
+				await options.mcpServers.bridge.instance.connect(st);
+				client = new Client({ name: "fake-cc", version: "1" });
+				await client.connect(ct);
+				yield { type: "system", subtype: "init", session_id: "sess-steer", tools: ["mcp__bridge__read"] };
+				yield se({ type: "message_start", message: { id: "m1", usage: { input_tokens: 1, output_tokens: 0 } } });
+				yield se({ type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "t1", name: "mcp__bridge__read", input: {} } });
+				yield se({ type: "content_block_stop", index: 0 });
+				yield se({ type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { output_tokens: 1 } });
+				yield se({ type: "message_stop" });
+				await client.callTool({ name: "read", arguments: {}, _meta: { "claudecode/toolUseId": "t1" } });
+				receivedPrompts.push((await it.next()).value);
+				yield se({ type: "message_start", message: { id: "m2", usage: { input_tokens: 1, output_tokens: 0 } } });
+				yield se({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } });
+				yield se({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "steered" } });
+				yield se({ type: "content_block_stop", index: 0 });
+				yield se({ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 1 } });
+				yield se({ type: "message_stop" });
+				yield { type: "result", subtype: "success", is_error: false };
+				await client.close();
+			})();
+			return Object.assign(gen, { interrupt: async () => client?.close().catch(() => {}) });
+		}) as any,
+	});
+
+	const u1 = { role: "user", content: "start", timestamp: 1 };
+	const first = await collect(engine.stream(model, context([u1])));
+	const tr = { role: "toolResult", toolCallId: "t1", toolName: "read", content: [{ type: "text", text: "ok" }], isError: false, timestamp: 2 };
+	const steer = { role: "user", content: "actually stop after this", timestamp: 3 };
+	const second = await collect(engine.stream(model, context([u1, first.final, tr, steer])));
+	assert.equal((second.final.content[0] as any).text, "steered");
+	assert.equal(receivedPrompts.length, 2);
+	assert.deepEqual(receivedPrompts[1].message.content, [{ type: "text", text: "actually stop after this" }]);
+});
+
+test("TurnWriter.closeToolCall records argumentsError on malformed or non-object JSON", () => {
+	const w = new TurnWriter(model);
+	const i1 = w.openToolCall("c1", "read");
+	w.appendToolArgs(i1, "{bad json");
+	const b1 = w.closeToolCall(i1);
+	assert.match(b1.argumentsError ?? "", /not valid JSON/);
+
+	const i2 = w.openToolCall("c2", "read");
+	w.appendToolArgs(i2, "[1, 2]");
+	const b2 = w.closeToolCall(i2);
+	assert.match(b2.argumentsError ?? "", /not a JSON object/);
+});

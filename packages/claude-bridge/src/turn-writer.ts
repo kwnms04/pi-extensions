@@ -18,10 +18,6 @@ export class TurnWriter {
 		return this.closed;
 	}
 
-	get hasContent(): boolean {
-		return this.msg.content.length > 0;
-	}
-
 	start(): void {
 		if (this.started || this.closed) return;
 		this.started = true;

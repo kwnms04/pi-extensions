@@ -9,7 +9,7 @@ let path = "";
 export function setDebug(on: boolean): void {
 	enabled = on;
 	if (on && !path) {
-		const dir = join(piAgentDir(), "bridge");
+		const dir = join(piAgentDir(), "claude-bridge");
 		mkdirSync(dir, { recursive: true, mode: 0o700 });
 		path = join(dir, "debug.log");
 	}

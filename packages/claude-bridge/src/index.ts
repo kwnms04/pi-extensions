@@ -1,15 +1,11 @@
-// pi-bridge: a Pi provider (`bridge`) over the logged-in claude CLI, plus the
-// `delegate_neon` tool that hands implementation work to agy.
-import { type AssistantMessageEventStream, createProvider, type Model, type SimpleStreamOptions, type TranscriptContext } from "@earendil-works/pi-ai";
+// claude-bridge: a Pi provider (`bridge`) over the logged-in claude CLI.
+import { type AssistantMessageEventStream, createProvider, type Model, type Provider, type SimpleStreamOptions, type TranscriptContext } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { join } from "node:path";
-import { type AgyModel, fetchAgyModels, readAgyModelsCache, writeAgyModelsCache } from "./agy-models.ts";
 import { claudeAuthStatus, hasClaudeCredentials, resolveExecutable, runVersion } from "./cli.ts";
-import { type BridgeConfig, type ConfigSource, loadConfig, piAgentDir } from "./config.ts";
+import { type BridgeConfig, type ConfigSource, loadConfig } from "./config.ts";
 import { debug, setDebug } from "./debug.ts";
-import { ClaudeEngine } from "./claude/engine.ts";
-import { BRIDGE_API, claudeModels, PROVIDER_ID } from "./models.ts";
-import { registerNeonTool } from "./neon/tool.ts";
+import { ClaudeEngine, probeClaudeModels } from "./engine.ts";
+import { BRIDGE_API, type BridgeModel, claudeModels, mergeClaudeModels, PROVIDER_ID } from "./models.ts";
 import type { EngineSession } from "./session-plan.ts";
 import { errorStream } from "./stream-util.ts";
 
@@ -21,23 +17,22 @@ export interface PersistedState {
 	claude?: EngineSession;
 }
 
-type AgyStatus = { state: "unknown" } | { state: "ok"; fetchedAt: number } | { state: "signed-out" } | { state: "error"; error: string };
-
-export class Bridge {
+export class ClaudeBridge {
 	config!: BridgeConfig;
 	sources: ConfigSource[] = [];
 	claudeExe?: string;
-	agyExe?: string;
-	agyAvailable?: AgyModel[];
-	agyStatus: AgyStatus = { state: "unknown" };
 	cwd = process.cwd();
 	piSessionId?: string;
+	modelRegistry?: ExtensionContext["modelRegistry"];
+	provider?: Provider;
+	private cachedModels?: BridgeModel[];
 	/** Engine session changed since the last persisted entry. */
 	dirty = false;
 	readonly claude: ClaudeEngine;
-	private refreshing?: Promise<void>;
+	private readonly probeModels: typeof probeClaudeModels;
 
-	constructor(private pi: ExtensionAPI) {
+	constructor(private pi: ExtensionAPI, deps: { probeModels?: typeof probeClaudeModels } = {}) {
+		this.probeModels = deps.probeModels ?? probeClaudeModels;
 		this.claude = new ClaudeEngine({
 			config: () => this.config,
 			executable: () => this.claudeExe,
@@ -48,25 +43,15 @@ export class Bridge {
 		});
 	}
 
-	get cachePath(): string {
-		return join(piAgentDir(), "bridge", "agy-models.json");
-	}
-
 	loadConfig(ctx?: ExtensionContext): void {
 		const { config, sources } = loadConfig({ cwd: ctx?.cwd ?? process.cwd(), projectTrusted: ctx?.isProjectTrusted() ?? false });
 		this.config = config;
 		this.sources = sources;
 		setDebug(config.debug);
-		this.claudeExe = config.claude.enabled ? resolveExecutable(config.claude.executable, ["claude"]) : undefined;
-		this.agyExe = config.agy.enabled ? resolveExecutable(config.agy.executable, ["agy", "antigravity"]) : undefined;
-		if (!this.agyAvailable) {
-			const cached = readAgyModelsCache(this.cachePath);
-			if (cached) {
-				this.agyAvailable = cached.models;
-				this.agyStatus = { state: "ok", fetchedAt: cached.fetchedAt };
-			}
-		}
-		debug("config", { config, sources, claudeExe: this.claudeExe, agyExe: this.agyExe });
+		const nextExe = config.enabled ? resolveExecutable(config.executable, ["claude"]) : undefined;
+		if (nextExe !== this.claudeExe) this.cachedModels = undefined;
+		this.claudeExe = nextExe;
+		debug("config", { config, sources, claudeExe: this.claudeExe });
 	}
 
 	claudeReady(): boolean {
@@ -74,16 +59,18 @@ export class Bridge {
 	}
 
 	models() {
-		return this.claudeReady() ? claudeModels() : [];
+		return this.claudeReady() ? (this.cachedModels ?? claudeModels()) : [];
 	}
 
 	register(trigger: string): void {
-		const models = this.models().map((m) => ({ ...m, api: BRIDGE_API, baseUrl: BRIDGE_API, provider: PROVIDER_ID }));
-		const source = this.claudeReady() ? "Claude Code login" : undefined;
+		const stamp = (list: BridgeModel[]) => list.map((m) => ({ ...m, api: BRIDGE_API, baseUrl: BRIDGE_API, provider: PROVIDER_ID }));
+		const ready = this.claudeReady();
+		const models = stamp(this.models());
+		const source = ready ? "Claude Code login" : undefined;
 		const streamSimple = (model: Model<any>, context: TranscriptContext, options?: SimpleStreamOptions) => this.stream(model, context, options);
 		const provider = createProvider({
 			id: PROVIDER_ID,
-			name: "Pi Bridge",
+			name: "Claude Bridge",
 			baseUrl: BRIDGE_API,
 			auth: {
 				apiKey: {
@@ -93,43 +80,33 @@ export class Bridge {
 				},
 			},
 			models,
+			fetchModels: ready
+				? async (refreshCtx) => {
+						const exe = this.claudeExe;
+						if (!exe) return stamp(this.models());
+						const live = this.modelRegistry?.getProvider("anthropic")?.getModels() ?? [];
+						try {
+							const supported = await this.probeModels({ executable: exe, cwd: this.cwd, signal: refreshCtx.signal });
+							const merged = mergeClaudeModels(claudeModels(), live, supported);
+							this.cachedModels = merged;
+							debug("model refresh", { live: live.length, supported: supported.length, total: merged.length });
+							return stamp(merged);
+						} catch (err) {
+							debug("model refresh failed", String(err));
+							throw err;
+						}
+					}
+				: undefined,
 			api: { stream: streamSimple, streamSimple },
 		});
+		this.provider = provider;
 		this.pi.registerProvider(provider);
 		debug("register", trigger, models.map((m) => m.id));
 	}
 
-	/** agy's model list, fetched on first use. */
-	async agyModelList(): Promise<AgyModel[] | undefined> {
-		if (!this.agyAvailable) await this.refreshAgy();
-		return this.agyAvailable;
-	}
-
-	/** Refresh the agy model list in the background. */
-	refreshAgy(): Promise<void> {
-		if (!this.agyExe) return Promise.resolve();
-		this.refreshing ??= fetchAgyModels(this.agyExe)
-			.then((result) => {
-				if (result.ok) {
-					const fetchedAt = Date.now();
-					this.agyAvailable = result.models;
-					this.agyStatus = { state: "ok", fetchedAt };
-					try {
-						writeAgyModelsCache(this.cachePath, { fetchedAt, models: result.models });
-					} catch (err) {
-						debug("agy cache write failed", String(err));
-					}
-				} else this.agyStatus = result.signedOut ? { state: "signed-out" } : { state: "error", error: result.error };
-			})
-			.finally(() => {
-				this.refreshing = undefined;
-			});
-		return this.refreshing;
-	}
-
 	stream(model: Model<any>, context: TranscriptContext, options?: SimpleStreamOptions): AssistantMessageEventStream {
 		if (model.id.startsWith("claude-")) return this.claude.stream(model, context, options);
-		return errorStream(model, `pi-bridge: ${model.id} is not served by the bridge provider.`);
+		return errorStream(model, `claude-bridge: ${model.id} is not served by the bridge provider.`);
 	}
 
 	/** Restore engine sessions from the latest bridge entry on the current branch. */
@@ -165,57 +142,30 @@ export class Bridge {
 	}
 
 	async status(): Promise<string> {
-		const lines: string[] = ["pi-bridge status"];
+		const lines: string[] = ["claude-bridge status"];
 		lines.push(`config: ${this.sources.length ? this.sources.map((s) => (s.error ? `${s.path} (invalid: ${s.error})` : s.path)).join(", ") : "defaults"}`);
 
-		const c = this.config.claude;
+		const c = this.config;
 		if (!c.enabled) lines.push("claude: disabled");
 		else if (!this.claudeExe) lines.push(`claude: executable not found${c.executable ? ` (${c.executable})` : " on PATH"}`);
 		else {
 			const [version, auth] = await Promise.all([runVersion(this.claudeExe), claudeAuthStatus(this.claudeExe)]);
 			const login = auth ? (auth.loggedIn ? `logged in (${auth.authMethod ?? "unknown method"})` : "not logged in") : "login status unknown";
-			lines.push(`claude: ${this.claudeExe} ${version ?? "(version unknown)"}, ${login}, ${this.claudeReady() ? claudeModels().length : 0} models`);
-		}
-
-		const a = this.config.agy;
-		if (!a.enabled) lines.push("agy: disabled");
-		else if (!this.agyExe) lines.push(`agy: executable not found${a.executable ? ` (${a.executable})` : " on PATH"}; delegate_neon unavailable`);
-		else {
-			const version = await runVersion(this.agyExe);
-			const s = this.agyStatus;
-			const state =
-				s.state === "ok" ? `models fetched ${new Date(s.fetchedAt).toLocaleString()}` : s.state === "signed-out" ? "not signed in" : s.state === "error" ? `model list failed: ${s.error}` : "model list not fetched yet";
-			lines.push(`agy: ${this.agyExe} ${version ?? "(version unknown)"}, ${state}`);
-			const n = this.config.neon;
-			const model = this.agyAvailable?.find((m) => m.id === n.model);
-			lines.push(
-				!n.enabled
-					? "delegate_neon: disabled (neon.enabled)"
-					: this.agyStatus.state === "signed-out"
-						? "delegate_neon: unavailable, agy is not signed in"
-						: this.agyAvailable && !model
-							? `delegate_neon: unavailable, agy does not offer ${n.model}`
-							: `delegate_neon: ${n.model}, effort ${n.effort}, web ${n.web ? "on" : "off"}, ${n.timeoutMin ? `limit ${n.timeoutMin} min` : "no time limit"}`,
-			);
+			const modelCount = this.claudeReady() ? (this.provider?.getModels().length ?? claudeModels().length) : 0;
+			lines.push(`claude: ${this.claudeExe} ${version ?? "(version unknown)"}, ${login}, ${modelCount} models`);
 		}
 		return lines.join("\n");
 	}
 }
 
 export default async function (pi: ExtensionAPI) {
-	const bridge = new Bridge(pi);
+	const bridge = new ClaudeBridge(pi);
 	bridge.loadConfig();
-	void bridge.refreshAgy();
 	bridge.register("load");
-	registerNeonTool(pi, {
-		config: () => bridge.config,
-		executable: () => bridge.agyExe,
-		models: () => bridge.agyModelList(),
-		cwd: () => bridge.cwd,
-	});
 
 	pi.on("session_start", async (event, ctx) => {
 		bridge.cwd = ctx.cwd;
+		bridge.modelRegistry = ctx.modelRegistry;
 		bridge.loadConfig(ctx);
 		bridge.register("session_start");
 		if (event.reason !== "startup" && event.reason !== "reload") await bridge.claude.cancel("Session changed");
@@ -226,20 +176,26 @@ export default async function (pi: ExtensionAPI) {
 		const m = (event as { message?: { role?: string; provider?: string } }).message;
 		if (m?.role === "assistant" && m.provider === PROVIDER_ID) bridge.persist();
 	});
-	pi.on("agent_end", () => bridge.persist());
+	pi.on("agent_end", async () => {
+		bridge.persist();
+		await bridge.claude.cancel("Agent ended");
+	});
 	pi.on("session_shutdown", async () => {
 		bridge.persist();
 		await bridge.claude.cancel("Pi is shutting down");
 	});
 
 	pi.registerCommand("bridge", {
-		description: "pi-bridge status (`/bridge refresh` re-reads config and the agy model list)",
+		description: "claude-bridge status (`/bridge refresh` re-reads config)",
 		getArgumentCompletions: (prefix) => ["refresh"].filter((s) => s.startsWith(prefix)).map((value) => ({ value, label: value })),
 		handler: async (args, ctx) => {
 			if (args.trim() === "refresh") {
+				bridge.modelRegistry = ctx.modelRegistry;
 				bridge.loadConfig(ctx);
-				await bridge.refreshAgy();
 				bridge.register("command");
+				if (bridge.claudeReady()) {
+					await ctx.modelRegistry.refresh({ providers: [PROVIDER_ID] }).catch((err) => debug("command model refresh failed", String(err)));
+				}
 			}
 			ctx.ui.notify(await bridge.status(), "info");
 		},

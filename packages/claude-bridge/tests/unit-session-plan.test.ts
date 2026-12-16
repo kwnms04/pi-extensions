@@ -63,3 +63,7 @@ test("history without an engine session is replayed", () => {
 test("nothing to send when the transcript ends with a tool result", () => {
 	assert.equal(planTurn([user(1), asst(2, "r1"), result(3, "t")], undefined).kind, "nothing");
 });
+
+test("fingerprint distinguishes equal-length content edits at the same timestamp", () => {
+	assert.notEqual(fingerprint([user(1, "abcd")]), fingerprint([user(1, "wxyz")]));
+});
