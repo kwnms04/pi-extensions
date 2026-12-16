@@ -79,9 +79,16 @@ interface ParsedMcpConfigError {
 
 function readMcpConfig(file: string): ParsedMcpConfig | ParsedMcpConfigError {
 	if (!existsSync(file)) return { ok: true, exists: false, root: { mcpServers: {} }, servers: {} };
+	let raw: string;
+	try {
+		raw = readFileSync(file, "utf8");
+	} catch (err) {
+		return { ok: false, error: `Failed to read ${file}: ${err instanceof Error ? err.message : String(err)}` };
+	}
+	if (!raw.trim()) return { ok: true, exists: true, root: { mcpServers: {} }, servers: {} };
 	let parsed: unknown;
 	try {
-		parsed = JSON.parse(readFileSync(file, "utf8"));
+		parsed = JSON.parse(raw);
 	} catch (err) {
 		return { ok: false, error: `Invalid JSON in ${file}: ${err instanceof Error ? err.message : String(err)}` };
 	}

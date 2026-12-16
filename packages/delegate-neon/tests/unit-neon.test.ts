@@ -304,6 +304,10 @@ test("installNeonAgy and uninstallNeonAgy preserve other MCP servers and reject 
 	const remaining = JSON.parse(readFileSync(join(configDir, "mcp_config.json"), "utf8"));
 	assert.deepEqual(remaining.mcpServers, { existing: { command: "keep-me" } });
 
+	writeFileSync(join(configDir, "mcp_config.json"), "   \n");
+	assert.equal(installNeonAgy({ configDir, shimPath }).ok, true);
+	assert.equal(inspectNeonAgy({ configDir, shimPath }).ready, true);
+
 	writeFileSync(join(configDir, "mcp_config.json"), "{ broken json");
 	assert.equal(installNeonAgy({ configDir, shimPath }).ok, false);
 	assert.equal(readFileSync(join(configDir, "mcp_config.json"), "utf8"), "{ broken json");
