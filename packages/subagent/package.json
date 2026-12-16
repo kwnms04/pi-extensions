@@ -1,0 +1,30 @@
+{
+  "name": "subagent",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Pi subagent extension powered by delegate-neon (markdown agent definitions, per-agent tool allowlists, parallel execution).",
+  "type": "module",
+  "license": "MIT",
+  "pi": {
+    "extensions": [
+      "./bundle/index.js"
+    ]
+  },
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "scripts": {
+    "build": "esbuild src/index.ts --bundle --platform=node --format=esm --target=node22 --outfile=bundle/index.js --external:@earendil-works/pi-ai --external:@earendil-works/pi-coding-agent",
+    "typecheck": "tsc --noEmit",
+    "test:unit": "node --import tsx --test tests/unit-*.test.ts",
+    "test": "npm run typecheck && npm run test:unit"
+  },
+  "dependencies": {
+    "delegate-neon": "*",
+    "typebox": "^1.3.27"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*"
+  }
+}
