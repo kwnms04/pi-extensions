@@ -23,7 +23,7 @@ import { filterToolsForMode, startMcpBridge, type ToolHost } from "../src/mcp-br
 const PKG_ROOT = fileURLToPath(new URL("..", import.meta.url));
 const FIX = join(fileURLToPath(new URL(".", import.meta.url)), "fixtures");
 const FAKE = join(FIX, "fake-agy.mjs");
-const SHIM_TS = join(PKG_ROOT, "src", "mcp-shim.ts");
+const SHIM_MJS = join(PKG_ROOT, "src", "mcp-shim.mjs");
 const MODELS = parseAgyModels(
 	"gemini-4-neon-high\tGemini 4 Neon (High)\ngemini-4-neon-medium\tGemini 4 Neon (Medium)\ngemini-4-neon-low\tGemini 4 Neon (Low)\n",
 );
@@ -315,7 +315,7 @@ test("installNeonAgy and uninstallNeonAgy preserve other MCP servers and reject 
 
 test("mcp-shim is inert without env vars and bridges list/call over Unix socket when active", async () => {
 	async function rpcSession(env: Record<string, string | undefined>, requests: Record<string, unknown>[]) {
-		const child = spawn(process.execPath, ["--import", "tsx", SHIM_TS], {
+		const child = spawn(process.execPath, [SHIM_MJS], {
 			env: { ...process.env, ...env },
 			stdio: ["pipe", "pipe", "pipe"],
 		});

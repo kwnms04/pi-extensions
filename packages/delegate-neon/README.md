@@ -12,12 +12,14 @@ Pi 코딩 에이전트(`pi-coding-agent`)의 지휘 모델(예: Claude Opus)이 
 - Pi (`@earendil-works/pi-coding-agent`)
 - 로컬에 설치·로그인된 `agy` CLI
 
-## 설치 및 빌드
+## 설치
 
 ```bash
-# 모노레포 루트에서 실행
+# 전체 모노레포 Git 설치 (권장)
+pi install git@github.com:kwnms04/pi-extensions.git
+
+# 또는 로컬 클론에서 개별 설치
 npm install
-npm run build -w delegate-neon
 pi install /path/to/pi-extension/packages/delegate-neon
 ```
 
@@ -79,7 +81,6 @@ pi install /path/to/pi-extension/packages/delegate-neon
 
 ```bash
 npm test -w delegate-neon           # 타입 검사 + 단위 테스트 (MCP shim/브리지 포함)
-npm run build -w delegate-neon      # index.js + mcp-shim.js 번들 빌드
 npm run check:neon -w delegate-neon # 실제 agy CLI + Pi 도구 격리/429 통합 점검
 ```
 

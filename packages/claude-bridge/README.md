@@ -12,12 +12,14 @@
 - Pi (`@earendil-works/pi-coding-agent`)
 - 로컬에 설치·로그인된 `claude` CLI
 
-## 설치 및 빌드
+## 설치
 
 ```bash
-# 모노레포 루트에서 실행
+# 전체 모노레포 Git 설치 (권장)
+pi install git@github.com:kwnms04/pi-extensions.git
+
+# 또는 로컬 클론에서 개별 설치
 npm install
-npm run build -w claude-bridge
 pi install /path/to/pi-extension/packages/claude-bridge
 ```
 

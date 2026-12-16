@@ -277,7 +277,7 @@ export async function delegate(
 
 	const install = inspectNeonAgy({ configDir: deps.configDir, shimPath: deps.shimPath });
 	if (install.mcpError) return failure(install.mcpError, startedAt);
-	if (!install.shimExists) return failure(`MCP shim not found at ${install.shimPath} (build delegate-neon first)`, startedAt);
+	if (!install.shimExists) return failure(`MCP shim not found at ${install.shimPath}`, startedAt);
 	if (!install.ready) return failure("agy integration is not installed or outdated; run /neon install", startedAt);
 
 	const models = await deps.models();

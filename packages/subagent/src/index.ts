@@ -58,15 +58,17 @@ const GUIDELINES = [
 	"Pass the returned `thread` id to continue the same subagent conversation; leave it out for unrelated work. After a write-capable subagent finishes, verify the changed files or run tests before reporting done: the report is a claim, the file list and command results are what the bridge observed.",
 ];
 
-/** Locate delegate-neon's bundled `mcp-shim.js` so both extensions share one agy MCP registration. */
+/** Locate delegate-neon's standalone `mcp-shim.mjs` so both extensions share one agy MCP registration. */
 export function resolveDelegateNeonShim(fromUrl: string = import.meta.url): string {
 	try {
 		const req = createRequire(fromUrl);
 		const pkgJson = req.resolve("delegate-neon/package.json");
+		const srcShim = join(dirname(pkgJson), "src", "mcp-shim.mjs");
+		if (existsSync(srcShim)) return srcShim;
 		return join(dirname(pkgJson), "bundle", "mcp-shim.js");
 	} catch {}
 	const here = dirname(fileURLToPath(fromUrl));
-	const sibling = join(here, "..", "..", "delegate-neon", "bundle", "mcp-shim.js");
+	const sibling = join(here, "..", "..", "delegate-neon", "src", "mcp-shim.mjs");
 	if (existsSync(sibling) || existsSync(join(here, "..", "..", "delegate-neon", "package.json"))) {
 		return sibling;
 	}
@@ -124,7 +126,7 @@ function formatStatus(ctx: ExtensionContext, neon: NeonExtension, shimPath: stri
 		if (install.mcpError) {
 			lines.push(`agy integration: error (${install.mcpError})`);
 		} else if (!install.shimExists) {
-			lines.push(`agy integration: shim missing at ${install.shimPath} (build delegate-neon first)`);
+			lines.push(`agy integration: shim missing at ${install.shimPath}`);
 		} else if (install.ready) {
 			lines.push(`agy integration: ready (${neon.config.model}, default effort ${neon.config.effort})`);
 		} else {

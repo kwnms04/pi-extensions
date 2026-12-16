@@ -12,17 +12,16 @@
 - **에이전트별 도구 권한 제어**: `delegate-neon` MCP 브리지에서 에이전트가 선언한 Pi 도구만 노출합니다(`subagent` 재귀 호출은 항상 차단).
 - **병렬 실행**: `tasks` 배열로 최대 8개(동시 4개) 서브에이전트를 한 번에 팬아웃 실행하거나, 모델이 `subagent` 도구를 병렬 호출할 수 있습니다.
 - **대화 이어가기(`thread`)**: 이전 실행의 `thread` ID를 넘기면 역할 프롬프트를 중복 주입하지 않고 같은 Neon 대화를 이어갑니다.
-- **`delegate-neon` 연동 공유**: `packages/delegate-neon/bundle/mcp-shim.js`와 `pi-neon-worker` 설정을 그대로 공유합니다. `agy` 연동 제거(`/neon uninstall`)는 `delegate-neon` 확장에서 합니다.
+- **`delegate-neon` 연동 공유**: `packages/delegate-neon/src/mcp-shim.mjs`와 `pi-neon-worker` 설정을 그대로 공유합니다. `agy` 연동 제거(`/neon uninstall`)는 `delegate-neon` 확장에서 합니다.
 
-## 설치 및 빌드
+## 설치
 
 ```bash
-# 모노레포 루트에서 실행
-npm install
-npm run build -w delegate-neon
-npm run build -w subagent
+# 전체 모노레포 Git 설치 (권장)
+pi install git@github.com:kwnms04/pi-extensions.git
 
-# 루트 일괄 설치 시 자동 인식, 또는 개별 설치:
+# 또는 로컬 클론에서 개별 설치
+npm install
 pi install /path/to/pi-extension/packages/subagent
 ```
 

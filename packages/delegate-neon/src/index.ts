@@ -91,7 +91,7 @@ export class NeonExtension {
 		if (install.mcpError) {
 			lines.push(`agy integration: error (${install.mcpError})`);
 		} else if (!install.shimExists) {
-			lines.push(`agy integration: shim missing at ${install.shimPath} (build delegate-neon first)`);
+			lines.push(`agy integration: shim missing at ${install.shimPath}`);
 		} else if (install.ready) {
 			lines.push(`agy integration: installed (${install.mcpPath}, ${install.agentPath})`);
 		} else {

@@ -7,7 +7,7 @@
   "license": "MIT",
   "pi": {
     "extensions": [
-      "./bundle/index.js"
+      "./src/index.ts"
     ]
   },
   "engines": {

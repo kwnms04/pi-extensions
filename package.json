@@ -7,7 +7,7 @@
   "license": "MIT",
   "pi": {
     "extensions": [
-      "packages/*/bundle/index.js"
+      "packages/*/src/index.ts"
     ]
   },
   "workspaces": [

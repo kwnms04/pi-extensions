@@ -24,12 +24,18 @@ export function workerAgentPath(configDir = agyConfigDir()): string {
 	return join(configDir, "agents", WORKER_AGENT, "agent.md");
 }
 
-/** Locate the bundled `mcp-shim.js` whether running from `bundle/` or `src/`. */
+/** Locate the standalone `mcp-shim.mjs` (falling back to bundled `mcp-shim.js` if present). */
 export function resolveShimPath(fromUrl: string = import.meta.url): string {
 	const here = dirname(fileURLToPath(fromUrl));
-	const sibling = join(here, "mcp-shim.js");
-	if (existsSync(sibling)) return sibling;
-	return join(here, "..", "bundle", "mcp-shim.js");
+	for (const candidate of [
+		join(here, "mcp-shim.mjs"),
+		join(here, "..", "src", "mcp-shim.mjs"),
+		join(here, "mcp-shim.js"),
+		join(here, "..", "bundle", "mcp-shim.js"),
+	]) {
+		if (existsSync(candidate)) return candidate;
+	}
+	return join(here, "mcp-shim.mjs");
 }
 
 /**
@@ -188,7 +194,7 @@ export function installNeonAgy(opts: { configDir?: string; shimPath?: string; no
 	const nodePath = opts.nodePath ?? process.execPath;
 
 	if (!existsSync(shimPath)) {
-		return { ok: false, mcpPath, agentPath, shimPath, error: `MCP shim not found at ${shimPath} (run npm run build -w delegate-neon)` };
+		return { ok: false, mcpPath, agentPath, shimPath, error: `MCP shim not found at ${shimPath}` };
 	}
 
 	const parsed = readMcpConfig(mcpPath);

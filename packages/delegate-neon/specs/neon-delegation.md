@@ -3,7 +3,7 @@
 > **현행 아키텍처 업데이트 노트:** 이 문서는 2026-12-04 초기 설계(`delegate_neon` 단일 도구 등록, MCP 브리지 미사용, `agy` 내장 코딩 도구 직접 사용, `neon.web` 옵션)를 바탕으로 작성되었으나, 이후 구현에서 아래 구조로 발전·대체되었다.
 > - **`delegate-neon` (`packages/delegate-neon`)**: 도구를 직접 등록하지 않고 격리된 Neon 위임 엔진(`delegate-neon/engine`)과 `/neon` 관리 명령을 제공한다.
 >   - `agy` 내장 코딩 도구와 사용자 커스터마이징(스킬·규칙·플러그인·훅)을 `pi-neon-worker` 에이전트 정의와 실행 단위 `--settings` `deny` 규칙으로 차단한다.
->   - 실행 단위 Unix 소켓 MCP 브리지(`bundle/mcp-shim.js` ↔ `startMcpBridge`)로 **Pi가 제공하는 도구만** `ctx.executeTool()`을 통해 노출하고, 수정 파일·실행 명령·거부 내역을 브리지가 직접 관찰한다.
+>   - 실행 단위 Unix 소켓 MCP 브리지(`src/mcp-shim.mjs` ↔ `startMcpBridge`)로 **Pi가 제공하는 도구만** `ctx.executeTool()`을 통해 노출하고, 수정 파일·실행 명령·거부 내역을 브리지가 직접 관찰한다.
 >   - `getSharedNeonExtension()`(`Symbol.for("pi-extension.delegate-neon.shared")`)으로 같은 Pi 프로세스의 형제 확장과 `NeonExtension` 상태(설정, `agy` 실행 파일, 모델 목록 캐시)를 공유한다.
 > - **`subagent` (`packages/subagent`)**: `delegate-neon/engine`을 사용해 `subagent` 도구(`executionMode: "parallel"`)를 등록한다. 마크다운 에이전트 정의(`.pi/agents/*.md`, `~/.pi/agent/agents/*.md`)와 **내장 `neon` 에이전트**(예전 `delegate_neon` 대체)를 단일·병렬 실행하며 `/subagents` 명령을 제공한다.
 
@@ -85,7 +85,7 @@ Pi 안에서 지휘 모델(예: Opus)이 계획·분할·검증을 맡고, 조�
 
 ### 3. `agy` 격리 실행 및 작업자 에이전트 (`pi-neon-worker`)
 - **설치·제거(명시적 실행만 허용)**:
-  - `/neon install` 또는 `/subagents install`을 실행해야 `~/.gemini/config/mcp_config.json`(또는 `$NEON_AGY_CONFIG_DIR/mcp_config.json`)에 `pi-neon` 항목(`command: process.execPath`, `args: [<delegate-neon>/bundle/mcp-shim.js]`, `timeoutSeconds: 86400`)을 원자적으로 등록하고, `agents/pi-neon-worker/agent.md`를 생성/갱신한다(레거시 `pi-neon-worker-web` 디렉터리도 정리).
+  - `/neon install` 또는 `/subagents install`을 실행해야 `~/.gemini/config/mcp_config.json`(또는 `$NEON_AGY_CONFIG_DIR/mcp_config.json`)에 `pi-neon` 항목(`command: process.execPath`, `args: [<delegate-neon>/src/mcp-shim.mjs]`, `timeoutSeconds: 86400`)을 원자적으로 등록하고, `agents/pi-neon-worker/agent.md`를 생성/갱신한다(레거시 `pi-neon-worker-web` 디렉터리도 정리).
   - `/neon uninstall`은 `pi-neon` MCP 항목(다른 서버 항목 보존)과 `pi-neon-worker` 디렉터리를 제거한다.
   - 기존 JSON이 손상된 경우 수정하지 않고 오류를 반환한다.
 - **작업자 에이전트 정의 (`pi-neon-worker`)**:
@@ -113,8 +113,8 @@ Pi 안에서 지휘 모델(예: Opus)이 계획·분할·검증을 맡고, 조�
   - `permissions.deny`: `["read(*)", "write_file(*)", "command(*)", "read_url(*)", ...다른 사용자 MCP 서버마다 "mcp(<name>/*)"]`
   - `deny`가 `allow`보다 우선하므로 사용자 `settings.json`에 넓은 허용 규칙이 있어도 `agy` 내장 동작과 타 MCP 서버를 차단한다. `--dangerously-skip-permissions`는 사용하지 않으며 사용자 `settings.json`도 수정하지 않는다.
 
-### 4. 실행 단위 Unix 소켓 MCP 브리지 (`mcp-bridge.ts`, `mcp-shim.ts`, `tool.ts`)
-- `bundle/mcp-shim.js`는 `mcp_config.json`에 등록되는 경량 stdio MCP 서버다. `PI_NEON_SOCKET`과 `PI_NEON_TOKEN`이 모두 설정되어 있지 않으면 `tools/list`에서 빈 배열(`[]`)을 돌려주고 `tools/call`을 거부해 일반 `agy` 사용 시 비활성 상태를 유지한다.
+### 4. 실행 단위 Unix 소켓 MCP 브리지 (`mcp-bridge.ts`, `mcp-shim.mjs`, `tool.ts`)
+- `src/mcp-shim.mjs`는 `mcp_config.json`에 등록되는 무빌드 경량 stdio MCP 서버다. `PI_NEON_SOCKET`과 `PI_NEON_TOKEN`이 모두 설정되어 있지 않으면 `tools/list`에서 빈 배열(`[]`)을 돌려주고 `tools/call`을 거부해 일반 `agy` 사용 시 비활성 상태를 유지한다.
 - 위임 실행마다 `startMcpBridge()`가 `tmpdir()` 아래 `0700` 임시 디렉터리에 `0600` Unix 소켓(`s.sock`)과 무작위 24바이트 hex 토큰(`timingSafeEqual` 검증)을 띄운다. 실행 종료 시 소켓과 임시 디렉터리를 정리한다.
 - 노출 도구 필터링(`filterToolsForMode`):
   - `excludeTools`에 든 도구는 항상 제외한다(`subagent` 실행 시 `["subagent", "delegate_neon"]`로 재귀 차단).

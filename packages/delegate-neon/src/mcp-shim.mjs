@@ -10,31 +10,31 @@ const TOKEN_ENV = "PI_NEON_TOKEN";
 const SERVER_NAME = "pi-neon";
 const SERVER_VERSION = "0.1.0";
 
-function send(msg: unknown): void {
+function send(msg) {
 	process.stdout.write(`${JSON.stringify(msg)}\n`);
 }
 
-function reply(id: unknown, result: unknown): void {
+function reply(id, result) {
 	send({ jsonrpc: "2.0", id, result });
 }
 
-function replyError(id: unknown, code: number, message: string): void {
+function replyError(id, code, message) {
 	send({ jsonrpc: "2.0", id, error: { code, message } });
 }
 
-function activeBridge(): { socketPath: string; token: string } | undefined {
+function activeBridge() {
 	const socketPath = process.env[SOCKET_ENV]?.trim();
 	const token = process.env[TOKEN_ENV]?.trim();
 	return socketPath && token ? { socketPath, token } : undefined;
 }
 
-function requestBridge(socketPath: string, payload: Record<string, unknown>): Promise<any> {
+function requestBridge(socketPath, payload) {
 	return new Promise((resolve, reject) => {
 		const sock = createConnection(socketPath);
 		sock.setEncoding("utf8");
 		let buf = "";
 		let settled = false;
-		const done = (fn: () => void) => {
+		const done = (fn) => {
 			if (settled) return;
 			settled = true;
 			sock.destroy();
@@ -43,7 +43,7 @@ function requestBridge(socketPath: string, payload: Record<string, unknown>): Pr
 		sock.on("connect", () => {
 			sock.write(`${JSON.stringify(payload)}\n`);
 		});
-		sock.on("data", (chunk: string) => {
+		sock.on("data", (chunk) => {
 			buf += chunk;
 			const nl = buf.indexOf("\n");
 			if (nl === -1) return;
@@ -61,7 +61,7 @@ function requestBridge(socketPath: string, payload: Record<string, unknown>): Pr
 	});
 }
 
-async function handle(msg: any): Promise<void> {
+async function handle(msg) {
 	const { id, method, params } = msg;
 	if (id === undefined) return; // notification
 
@@ -118,7 +118,7 @@ async function handle(msg: any): Promise<void> {
 const rl = createInterface({ input: process.stdin });
 rl.on("line", (line) => {
 	if (!line.trim()) return;
-	let msg: unknown;
+	let msg;
 	try {
 		msg = JSON.parse(line);
 	} catch {
