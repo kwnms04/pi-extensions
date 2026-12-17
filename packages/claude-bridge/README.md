@@ -48,9 +48,13 @@ pi install /path/to/pi-extension/packages/claude-bridge
   "modelEffortOverrides": {
     "claude-opus-4-6": "high"
   },
+  "env": {},
   "debug": false
 }
 ```
+
+- 자식 `claude` 프로세스에는 셸에 설정된 `ANTHROPIC_BASE_URL`, `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`이 기본적으로 제거되어 구독 로그인을 사용합니다.
+- `env`에 문자열 키-값을 지정하면 기본 제거 이후 덮어씁니다(예: 프록시 지정). 빈 문자열(`""`)은 해당 환경변수를 제거합니다.
 
 ### 환경변수
 
@@ -66,6 +70,8 @@ pi install /path/to/pi-extension/packages/claude-bridge
 
 ```bash
 npm test -w claude-bridge
+# 로컬에 로그인된 claude CLI로 수동 스모크 테스트 실행 (짧은 2턴)
+npm run test:smoke -w claude-bridge
 ```
 
 ## 라이선스
