@@ -159,6 +159,8 @@ class Collector {
 		const params = s.tool_info?.parameters as Record<string, unknown> | undefined;
 		const failed = s.state === "ERROR" || !!s.tool_info?.error;
 		if (s.state === "DONE" && !failed) {
+			// agy may report our MCP tools either via call_mcp_tool or as a direct `mcp_<server>_<tool>` call.
+			if (name.startsWith(`mcp_${MCP_SERVER_NAME}_`)) return;
 			if (name !== "call_mcp_tool") {
 				this.violation = `agy executed disallowed non-Pi tool: ${name}`;
 				onViolation(this.violation);

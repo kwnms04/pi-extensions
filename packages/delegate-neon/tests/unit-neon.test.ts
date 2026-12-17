@@ -258,6 +258,17 @@ test("isolation violations (non-Pi built-in or foreign MCP tool) fail the run", 
 	assert.match(rm.details.cause ?? "", /foreign MCP server: other-mcp/);
 });
 
+test("direct mcp_<server>_<tool> calls: own server allowed, foreign server rejected", async () => {
+	const ok = setup({ mode: "direct-pi-tool" });
+	const r = await run(ok.deps, ok.host);
+	assert.notEqual(r.isError, true);
+
+	const bad = setup({ mode: "direct-foreign-tool" });
+	const rb = await run(bad.deps, bad.host);
+	assert.equal(rb.isError, true);
+	assert.match(rb.details.cause ?? "", /disallowed non-Pi tool: mcp_other-mcp_bash/);
+});
+
 test("unavailable or uninstalled setups explain themselves", async () => {
 	const off = setup({ config: { enabled: false } });
 	assert.equal((await run(off.deps, off.host)).isError, true);
@@ -402,6 +413,31 @@ test("pre-aborted signal returns aborted without spawning agy", async () => {
 	assert.equal(r.details.status, "aborted");
 	assert.equal(r.isError, false);
 	assert.equal(existsSync(process.env.FAKE_AGY_OUT!), false);
+});
+
+test("abort mid-tool propagates abort signal to in-flight Pi tool and stops agy cleanly", async () => {
+	const { deps, host: baseHost } = setup();
+	const ac = new AbortController();
+	let toolAborted = false;
+	const host: ToolHost = {
+		tools: () => baseHost.tools(),
+		execute(_name, _args, signal) {
+			return new Promise((resolve) => {
+				const done = () => {
+					toolAborted = !!signal?.aborted;
+					resolve({ isError: true, content: [{ type: "text", text: "aborted" }] });
+				};
+				if (signal?.aborted) done();
+				else signal?.addEventListener("abort", done, { once: true });
+				ac.abort();
+			});
+		},
+	};
+	const r = await run(deps, host, {}, ac.signal);
+	assert.equal(toolAborted, true);
+	assert.equal(r.details.status, "aborted");
+	assert.equal(r.isError, false);
+	assert.match(r.details.cause ?? "", /aborted by the user/);
 });
 
 test("mcp-bridge rejects invalid tokens, catches host exceptions, preserves split UTF-8, and survives client disconnect", async () => {

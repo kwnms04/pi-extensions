@@ -70,6 +70,14 @@ if (mode === "replay") {
 		},
 	});
 	line({ event: "result", result: { conversation_id: "thread-v1", status: "SUCCESS", response: "done", usage: {} } });
+} else if (mode === "direct-pi-tool" || mode === "direct-foreign-tool") {
+	line({ event: "init", conversation_id: "thread-d1" });
+	const name = mode === "direct-pi-tool" ? "mcp_pi-neon_bash" : "mcp_other-mcp_bash";
+	line({
+		event: "step_update",
+		step_update: { conversation_id: "thread-d1", step_index: 2, state: "DONE", step_type: "tool", tool_name: name, tool_info: { name } },
+	});
+	line({ event: "result", result: { conversation_id: "thread-d1", status: "SUCCESS", response: "done", usage: {} } });
 } else if (mode === "violation-mcp") {
 	line({ event: "init", conversation_id: "thread-v2" });
 	line({
