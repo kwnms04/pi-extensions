@@ -21,9 +21,11 @@ import {
 	discoverAgents,
 } from "./agents.ts";
 import { GIT_DIFF_PARAMS, GIT_DIFF_TOOL_NAME, runGitDiff } from "./git-diff.ts";
+import { BackgroundJobManager, type RunSubagentsFn } from "./jobs.ts";
 import {
 	MAX_PARALLEL_TASKS,
 	runSubagents,
+	SUBAGENT_STOP_TOOL_NAME,
 	SUBAGENT_TOOL_NAME,
 	type SubagentParams,
 	type SubagentRunDetails,
@@ -53,7 +55,18 @@ const SUBAGENT_PARAMS = Type.Object({
 			description: `Run up to ${MAX_PARALLEL_TASKS} subagents concurrently (e.g. parallel investigation or review).`,
 		}),
 	),
+	background: Type.Optional(
+		Type.Boolean({
+			description: "Run in the background, return a job id immediately, and deliver the result later as a message.",
+		}),
+	),
 });
+
+const SUBAGENT_STOP_PARAMS = Type.Object({
+	id: Type.String({ description: "Background subagent job id to stop (e.g. sa1)." }),
+});
+
+const SUBAGENT_TOOLS = [SUBAGENT_TOOL_NAME, SUBAGENT_STOP_TOOL_NAME] as const;
 
 const GUIDELINES = [
 	"Delegate implementation to the `subagent` tool by default. Do the work yourself only when it is trivial and cheaper than writing the task (a one-line fix, a rename).",
@@ -61,6 +74,7 @@ const GUIDELINES = [
 	"Subagents do not see this conversation or project rule files automatically. Give each a self-contained task with the goal, relevant file paths, project rules/constraints, and completion criteria.",
 	"Use parallel `tasks` for independent read-only investigations or multi-angle reviews; avoid running multiple write-capable subagents on overlapping files simultaneously.",
 	"Pass the returned `thread` id to continue the same subagent conversation; leave it out for unrelated work. After a write-capable subagent finishes, verify the changed files or run tests before reporting done: the report is a claim, the file list and command results are what the bridge observed.",
+	"Set `background: true` for long-running work (implementation, large reviews or research) so you can keep working or talking with the user; the result arrives automatically as a message, so never poll or wait for it. Do not edit files a running background writer may touch.",
 ];
 
 const SOURCE_RANK: Record<AgentSource, number> = { builtin: 0, user: 1, project: 2 };
@@ -170,9 +184,14 @@ function formatStatus(ctx: ExtensionContext, neon: NeonExtension, shimPath: stri
 	return lines.join("\n");
 }
 
-export default async function (pi: ExtensionAPI) {
+export async function registerSubagentExtension(pi: ExtensionAPI, opts?: { runFn?: RunSubagentsFn }) {
 	const neon = getSharedNeonExtension();
 	const shimPath = resolveShimPath();
+	const runFn = opts?.runFn ?? runSubagents;
+	const jobs = new BackgroundJobManager({
+		sendMessage: (message, options) => pi.sendMessage(message, options),
+		runFn,
+	});
 
 	const deps: DelegateDeps = {
 		config: () => neon.config,
@@ -185,11 +204,12 @@ export default async function (pi: ExtensionAPI) {
 	const syncToolActive = (wasAvailable: boolean) => {
 		const shouldEnable = neon.config.enabled && !!neon.agyExe;
 		const active = pi.getActiveTools();
-		const hasTool = active.includes(SUBAGENT_TOOL_NAME);
-		if (!shouldEnable && hasTool) {
-			pi.setActiveTools(active.filter((t) => t !== SUBAGENT_TOOL_NAME));
-		} else if (shouldEnable && !hasTool && !wasAvailable) {
-			pi.setActiveTools([...active, SUBAGENT_TOOL_NAME]);
+		if (!shouldEnable) {
+			const next = active.filter((t) => !(SUBAGENT_TOOLS as readonly string[]).includes(t));
+			if (next.length !== active.length) pi.setActiveTools(next);
+		} else if (!wasAvailable) {
+			const missing = SUBAGENT_TOOLS.filter((t) => !active.includes(t));
+			if (missing.length) pi.setActiveTools([...active, ...missing]);
 		}
 	};
 
@@ -222,12 +242,13 @@ export default async function (pi: ExtensionAPI) {
 		name: SUBAGENT_TOOL_NAME,
 		label: "Neon Subagent",
 		description:
-			"Run one or multiple markdown-defined subagents (from .pi/agents/*.md or ~/.pi/agent/agents/*.md) on Gemini Neon via delegate-neon's isolated Pi tool bridge. Supports per-agent tool allowlists, thread resumption, and parallel fan-out.",
+			"Run one or multiple markdown-defined subagents (from .pi/agents/*.md or ~/.pi/agent/agents/*.md) on Gemini Neon via delegate-neon's isolated Pi tool bridge. Supports per-agent tool allowlists, thread resumption, parallel fan-out, and opt-in background execution.",
 		promptSnippet: "Run single or parallel markdown-defined subagents on Gemini Neon (isolated, per-agent Pi tools)",
 		promptGuidelines: GUIDELINES,
 		parameters: SUBAGENT_PARAMS,
 		executionMode: "parallel",
 		async execute(_id, params, signal, onUpdate, ctx) {
+			jobs.setContext(ctx);
 			const discovery = discoverAgents({ cwd: ctx.cwd, projectTrusted: ctx.isProjectTrusted() });
 			const blocking = findBlockingAgentErrors(params, discovery);
 			if (blocking.length) {
@@ -238,10 +259,26 @@ export default async function (pi: ExtensionAPI) {
 					isError: true,
 				};
 			}
-			const r = await runSubagents({
+			const startCwd = ctx.cwd;
+			const runDeps: DelegateDeps = { ...deps, cwd: () => startCwd };
+			if (params.background) {
+				const started = jobs.start({
+					params,
+					agents: discovery.agents,
+					deps: runDeps,
+					host: piToolHost(ctx),
+					ctx,
+				});
+				return {
+					content: [{ type: "text", text: started.text }],
+					details: started.details,
+					isError: !started.ok,
+				};
+			}
+			const r = await runFn({
 				params,
 				agents: discovery.agents,
-				deps: { ...deps, cwd: () => ctx.cwd },
+				deps: runDeps,
 				host: piToolHost(ctx),
 				signal,
 				onProgress: (text) => onUpdate?.({ content: [{ type: "text", text }], details: {} as SubagentRunDetails }),
@@ -250,11 +287,34 @@ export default async function (pi: ExtensionAPI) {
 		},
 	});
 
+	pi.registerTool({
+		name: SUBAGENT_STOP_TOOL_NAME,
+		label: "Stop Subagent Job",
+		description: "Abort a running background subagent job by id.",
+		promptSnippet: "Abort a running background subagent job by id",
+		parameters: SUBAGENT_STOP_PARAMS,
+		async execute(_id, params, _signal, _onUpdate, ctx) {
+			jobs.setContext(ctx);
+			const res = jobs.stop(params.id);
+			return {
+				content: [{ type: "text", text: res.message }],
+				details: { jobId: params.id.trim(), stopped: res.ok },
+				isError: !res.ok,
+			};
+		},
+	});
+
 	pi.on("session_start", (_event, ctx) => {
 		const wasAvailable = neon.config.enabled && !!neon.agyExe;
 		neon.cwd = ctx.cwd;
 		neon.loadConfig(ctx);
+		jobs.setContext(ctx);
 		syncToolActive(wasAvailable);
+	});
+
+	pi.on("session_shutdown", (_event, ctx) => {
+		jobs.setContext(ctx);
+		jobs.stopAll();
 	});
 
 	pi.on("before_agent_start", (event, ctx) => {
@@ -266,12 +326,39 @@ export default async function (pi: ExtensionAPI) {
 	});
 
 	pi.registerCommand("subagents", {
-		description: "List Neon subagents and status (`/subagents refresh`, `/subagents install`)",
-		getArgumentCompletions: (prefix) =>
-			["refresh", "install"].filter((s) => s.startsWith(prefix)).map((value) => ({ value, label: value })),
+		description: "List Neon subagents and status (`/subagents refresh`, `/subagents install`, `/subagents jobs`, `/subagents stop <id>`)",
+		getArgumentCompletions: (prefix) => {
+			if (prefix.startsWith("stop ")) {
+				const idPrefix = prefix.slice("stop ".length);
+				return jobs
+					.running()
+					.filter((j) => j.id.startsWith(idPrefix))
+					.map((j) => ({ value: `stop ${j.id}`, label: `stop ${j.id} (${j.agents.join(", ")})` }));
+			}
+			return ["refresh", "install", "jobs", "stop"]
+				.filter((s) => s.startsWith(prefix))
+				.map((value) => ({ value, label: value }));
+		},
 		handler: async (args, ctx) => {
 			neon.cwd = ctx.cwd;
+			jobs.setContext(ctx);
 			const cmd = args.trim();
+			if (cmd === "jobs") {
+				ctx.ui.notify(jobs.formatList(), "info");
+				return;
+			}
+			if (cmd === "stop" || cmd.startsWith("stop ")) {
+				const id = cmd.slice("stop".length).trim();
+				if (!id) {
+					const running = jobs.running().map((j) => j.id);
+					const hint = running.length ? ` Running: ${running.join(", ")}.` : " No running background jobs.";
+					ctx.ui.notify(`Usage: /subagents stop <id>.${hint}`, "warning");
+					return;
+				}
+				const res = jobs.stop(id);
+				ctx.ui.notify(res.message, res.ok ? "info" : "error");
+				return;
+			}
 			if (cmd === "install") {
 				const res = installNeonAgy({ shimPath });
 				if (res.ok) {
@@ -290,4 +377,8 @@ export default async function (pi: ExtensionAPI) {
 			ctx.ui.notify(formatStatus(ctx, neon, shimPath), "info");
 		},
 	});
+}
+
+export default async function (pi: ExtensionAPI) {
+	await registerSubagentExtension(pi);
 }

@@ -1,0 +1,27 @@
+{
+  "name": "background",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Small Pi background shell job runner with automatic exit notifications.",
+  "type": "module",
+  "license": "MIT",
+  "pi": {
+    "extensions": [
+      "./src/index.ts"
+    ]
+  },
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test:unit": "node --import tsx --test tests/unit-*.test.ts",
+    "test": "npm run typecheck && npm run test:unit"
+  },
+  "dependencies": {
+    "typebox": "^1.3.27"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*"
+  }
+}

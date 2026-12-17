@@ -13,6 +13,7 @@ import {
 import type { AgentConfig } from "./agents.ts";
 
 export const SUBAGENT_TOOL_NAME = "subagent";
+export const SUBAGENT_STOP_TOOL_NAME = "subagent_stop";
 export const MAX_PARALLEL_TASKS = 8;
 export const MAX_CONCURRENCY = 4;
 export const MAX_PARALLEL_RESULT_CHARS = 24_000;
@@ -30,7 +31,17 @@ export interface SubagentParams {
 	thread?: string;
 	effort?: string;
 	tasks?: SubagentTaskInput[];
+	background?: boolean;
 }
+
+export interface ResolvedSubagentInput {
+	agent: AgentConfig;
+	input: SubagentTaskInput;
+}
+
+export type ResolveSubagentInputsResult =
+	| { ok: true; inputs: ResolvedSubagentInput[]; isParallel: boolean }
+	| { ok: false; error: string };
 
 export interface SubagentRunItem {
 	agent: string;
@@ -42,6 +53,7 @@ export interface SubagentRunDetails {
 	mode: "single" | "parallel";
 	runs: SubagentRunItem[];
 	elapsedMs: number;
+	jobId?: string;
 }
 
 export interface SubagentRunResult {
@@ -59,7 +71,7 @@ export function composeAgentTask(agent: AgentConfig, task: string, thread?: stri
 	return `<role name="${agent.name}">\n${agent.systemPrompt}\n</role>\n\n<task>\n${cleanTask}\n</task>`;
 }
 
-function formatElapsed(ms: number): string {
+export function formatElapsed(ms: number): string {
 	const s = Math.round(ms / 1000);
 	return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m${String(s % 60).padStart(2, "0")}s`;
 }
@@ -99,7 +111,8 @@ function toDelegateParams(agent: AgentConfig, item: SubagentTaskInput): Delegate
 		task: composeAgentTask(agent, item.task, item.thread),
 		mode: agent.mode,
 		...(agent.tools !== undefined ? { allowedTools: agent.tools } : {}),
-		excludeTools: [SUBAGENT_TOOL_NAME, "delegate_neon"],
+		// Background job tools wake only the parent session, so a child would wait forever on them.
+		excludeTools: [SUBAGENT_TOOL_NAME, SUBAGENT_STOP_TOOL_NAME, "delegate_neon", "bg_run", "bg_status", "bg_kill"],
 		...(agent.model ? { model: agent.model } : {}),
 		...(item.effort ?? agent.effort ? { effort: item.effort ?? agent.effort } : {}),
 		...(item.thread ? { thread: item.thread } : {}),
@@ -156,6 +169,61 @@ export function formatParallelResults(runs: readonly SubagentRunItem[], elapsedM
 	return `${header}\n\n${sections.join("\n\n")}`;
 }
 
+export function resolveSubagentInputs(
+	params: SubagentParams,
+	agents: readonly AgentConfig[],
+): ResolveSubagentInputsResult {
+	const hasSingle = params.agent !== undefined || params.task !== undefined;
+	const hasParallel = params.tasks !== undefined;
+
+	if (hasSingle && hasParallel) {
+		return { ok: false, error: 'Provide either ("agent" + "task") or "tasks", not both.' };
+	}
+	if (!hasSingle && !hasParallel) {
+		return { ok: false, error: 'Provide either ("agent" + "task") for a single run or "tasks" for parallel runs.' };
+	}
+
+	const byName = new Map(agents.map((a) => [a.name, a]));
+	const availableHint = agents.length
+		? `Available agents: ${agents.map((a) => a.name).join(", ")}`
+		: "No agents found. Add markdown agent files under .pi/agents/*.md or ~/.pi/agent/agents/*.md.";
+
+	let rawInputs: SubagentTaskInput[];
+	let isParallel: boolean;
+
+	if (hasParallel) {
+		isParallel = true;
+		if (!Array.isArray(params.tasks) || params.tasks.length === 0) {
+			return { ok: false, error: '"tasks" must be a non-empty array.' };
+		}
+		if (params.tasks.length > MAX_PARALLEL_TASKS) {
+			return { ok: false, error: `Too many parallel tasks (${params.tasks.length}). Maximum is ${MAX_PARALLEL_TASKS}.` };
+		}
+		rawInputs = params.tasks;
+	} else {
+		isParallel = false;
+		if (!params.agent?.trim() || !params.task?.trim()) {
+			return { ok: false, error: 'Both "agent" and "task" are required for a single run.' };
+		}
+		rawInputs = [{ agent: params.agent.trim(), task: params.task, thread: params.thread, effort: params.effort }];
+	}
+
+	// Validate all requested agents and tasks up front before spawning any process.
+	const resolved: ResolvedSubagentInput[] = [];
+	for (let i = 0; i < rawInputs.length; i++) {
+		const item = rawInputs[i];
+		const name = item.agent?.trim();
+		if (!name) return { ok: false, error: `Task #${i + 1} is missing an agent name.` };
+		if (!item.task?.trim()) return { ok: false, error: `Task #${i + 1} (${name}) is missing a task description.` };
+		if (!item.effort) return { ok: false, error: `Task #${i + 1} (${name}) is missing "effort" (low|medium|high|xhigh|max).` };
+		const agent = byName.get(name);
+		if (!agent) return { ok: false, error: `Unknown agent "${name}". ${availableHint}` };
+		resolved.push({ agent, input: { ...item, agent: name } });
+	}
+
+	return { ok: true, inputs: resolved, isParallel };
+}
+
 export async function runSubagents(opts: {
 	params: SubagentParams;
 	agents: readonly AgentConfig[];
@@ -170,53 +238,9 @@ export async function runSubagents(opts: {
 	const { params, agents, deps, host, signal, onProgress } = opts;
 	const runDelegate = opts.delegateFn ?? delegate;
 
-	const hasSingle = params.agent !== undefined || params.task !== undefined;
-	const hasParallel = params.tasks !== undefined;
-
-	if (hasSingle && hasParallel) {
-		return fail('Provide either ("agent" + "task") or "tasks", not both.', startedAt);
-	}
-	if (!hasSingle && !hasParallel) {
-		return fail('Provide either ("agent" + "task") for a single run or "tasks" for parallel runs.', startedAt);
-	}
-
-	const byName = new Map(agents.map((a) => [a.name, a]));
-	const availableHint = agents.length
-		? `Available agents: ${agents.map((a) => a.name).join(", ")}`
-		: "No agents found. Add markdown agent files under .pi/agents/*.md or ~/.pi/agent/agents/*.md.";
-
-	let inputs: SubagentTaskInput[];
-	let isParallel: boolean;
-
-	if (hasParallel) {
-		isParallel = true;
-		if (!Array.isArray(params.tasks) || params.tasks.length === 0) {
-			return fail('"tasks" must be a non-empty array.', startedAt);
-		}
-		if (params.tasks.length > MAX_PARALLEL_TASKS) {
-			return fail(`Too many parallel tasks (${params.tasks.length}). Maximum is ${MAX_PARALLEL_TASKS}.`, startedAt);
-		}
-		inputs = params.tasks;
-	} else {
-		isParallel = false;
-		if (!params.agent?.trim() || !params.task?.trim()) {
-			return fail('Both "agent" and "task" are required for a single run.', startedAt);
-		}
-		inputs = [{ agent: params.agent.trim(), task: params.task, thread: params.thread, effort: params.effort }];
-	}
-
-	// Validate all requested agents and tasks up front before spawning any process.
-	const resolved: { agent: AgentConfig; input: SubagentTaskInput }[] = [];
-	for (let i = 0; i < inputs.length; i++) {
-		const item = inputs[i];
-		const name = item.agent?.trim();
-		if (!name) return fail(`Task #${i + 1} is missing an agent name.`, startedAt);
-		if (!item.task?.trim()) return fail(`Task #${i + 1} (${name}) is missing a task description.`, startedAt);
-		if (!item.effort) return fail(`Task #${i + 1} (${name}) is missing "effort" (low|medium|high|xhigh|max).`, startedAt);
-		const agent = byName.get(name);
-		if (!agent) return fail(`Unknown agent "${name}". ${availableHint}`, startedAt);
-		resolved.push({ agent, input: { ...item, agent: name } });
-	}
+	const validation = resolveSubagentInputs(params, agents);
+	if (!validation.ok) return fail(validation.error, startedAt);
+	const { inputs: resolved, isParallel } = validation;
 
 	// Single execution path
 	if (!isParallel) {

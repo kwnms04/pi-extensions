@@ -12,6 +12,7 @@
 - **읽기 전용 `git_diff` 도구 (`deferred`)**: 부모 모델에는 노출되지 않고 서브에이전트(예: `reviewer`)만 브리지를 통해 호출할 수 있는 읽기 전용 diff 도구를 등록합니다.
 - **에이전트별 도구 권한 제어**: `delegate-neon` MCP 브리지에서 에이전트가 선언한 Pi 도구만 노출합니다(`subagent` 재귀 호출은 항상 차단).
 - **병렬 실행**: `tasks` 배열로 최대 8개(동시 4개) 서브에이전트를 한 번에 팬아웃 실행하거나, 모델이 `subagent` 도구를 병렬 호출할 수 있습니다.
+- **백그라운드 실행**: `background: true`로 단일 실행 또는 `tasks` 배치를 백그라운드로 실행(최대 4개 동시 실행)하고 작업 ID(`sa1`, ...)를 즉시 반환받습니다. 완료되면 결과가 메시지로 자동 전달되며, UI 위젯(`subagent-jobs`)으로 진행 상황을 표시합니다.
 - **대화 이어가기(`thread`)**: 이전 실행의 `thread` ID를 넘기면 역할 프롬프트를 중복 주입하지 않고 같은 Neon 대화를 이어갑니다.
 - **`delegate-neon` 연동 공유**: `packages/delegate-neon/src/mcp-shim.mjs`와 `pi-neon-worker` 설정을 그대로 공유합니다. `agy` 연동 제거(`/neon uninstall`)는 `delegate-neon` 확장에서 합니다.
 
@@ -81,13 +82,24 @@ effort: medium
 | `reviewer` | `read`, `grep`, `find`, `ls`, `git_diff` (`effort: high`) | `git_diff` 기반 코드 변경 사항, 계획, 제안 해법의 근거 중심 읽기 전용 리뷰 |
 | `researcher` | `read`, `web_search`, `fetch_content`, `get_search_content`, `source_check` (`effort: medium`) | 다각도 검색과 원출처 검증을 통한 웹 리서치 |
 
-## 도구 (`subagent`, `git_diff`)
+## 도구 (`subagent`, `subagent_stop`, `git_diff`)
 
 ### `subagent`
 
-- **단일 실행**: `{ agent: "reviewer", task: "...", thread?: "...", effort?: "medium" }`
-- **병렬 실행**: `{ tasks: [{ agent: "reviewer", task: "..." }, { agent: "verifier", task: "..." }] }`
-- **동적 활성화**: `session_start` 및 `/subagents refresh` 시 `neon.json`의 `enabled`가 `false`이거나 `agy` 실행 파일을 찾지 못하면 `subagent` 도구를 자동으로 비활성화하며, 조건이 복구되면 다시 활성화합니다(사용자가 직접 비활성화한 상태는 유지).
+- **단일 실행**: `{ agent: "reviewer", task: "...", thread?: "...", effort: "medium", background?: true }`
+- **병렬 실행**: `{ tasks: [{ agent: "reviewer", task: "...", effort: "high" }, { agent: "verifier", task: "...", effort: "medium" }], background?: true }`
+- **백그라운드 실행 (`background: true`)**: 입력과 에이전트 정의를 먼저 동기 검증한 뒤, 실행을 기다리지 않고 작업 ID(`sa1`, `sa2`, ...)를 즉시 반환합니다.
+  - 실행 중인 백그라운드 작업은 최대 4개로 제한됩니다.
+  - 작업이 끝나면(또는 오류가 발생하면) `subagent-job` 커스텀 메시지로 결과가 자동 전달되며(`triggerTurn: true`, `deliverAs: "steer"`), 별도로 폴링할 필요가 없습니다.
+  - UI가 활성화된 환경에서는 `subagent-jobs` 위젯에 실행 중인 작업별 마지막 진행 줄(`▸ sa1 reviewer, scout · ...`)을 표시하고, 실행 중인 작업이 없으면 위젯을 자동으로 지웁니다.
+  - 세션 종료(`session_shutdown`) 시 실행 중인 모든 백그라운드 작업을 중단합니다.
+- **동적 활성화**: `session_start` 및 `/subagents refresh` 시 `neon.json`의 `enabled`가 `false`이거나 `agy` 실행 파일을 찾지 못하면 `subagent`와 `subagent_stop` 도구를 함께 비활성화하며, 조건이 복구되면 다시 활성화합니다(사용자가 직접 비활성화한 상태는 유지).
+
+### `subagent_stop`
+
+- **파라미터**: `{ id: "sa1" }`
+- 실행 중인 백그라운드 서브에이전트 작업을 중단(`AbortController.abort()`)합니다. 중단된 작업은 별도 턴을 유발하는 완료 메시지를 보내지 않습니다.
+- 알 수 없거나 이미 종료된 작업 ID를 넘기면 현재 실행 중인 작업 ID 목록과 함께 오류를 반환합니다.
 
 ### `git_diff`
 
@@ -101,7 +113,9 @@ effort: medium
 ## 슬래시 명령
 
 - `/subagents`: 발견된 에이전트 목록, 파싱 오류, Neon 연동 상태를 표시합니다.
-- `/subagents refresh`: `neon.json` 설정과 `agy` 모델 목록을 다시 불러오고 `subagent` 도구 활성 상태를 동기화합니다.
+- `/subagents jobs`: 현재 세션의 백그라운드 서브에이전트 작업 목록(실행 중 및 종료된 작업 상태)을 표시합니다.
+- `/subagents stop <id>`: 실행 중인 백그라운드 서브에이전트 작업을 중단합니다.
+- `/subagents refresh`: `neon.json` 설정과 `agy` 모델 목록을 다시 불러오고 `subagent`·`subagent_stop` 도구 활성 상태를 동기화합니다.
 - `/subagents install`: `delegate-neon`의 `pi-neon` MCP 중계기와 `pi-neon-worker` 에이전트를 `agy`에 등록합니다.
 
 ## 테스트

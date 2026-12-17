@@ -143,7 +143,7 @@ test("single run passes per-agent allowlist, recursion excludes, effort, and lab
 	assert.equal(res.isError, false);
 	assert.equal(res.details.mode, "single");
 	assert.deepEqual(captured?.allowedTools, ["read", "grep", "find", "ls"]);
-	assert.deepEqual(captured?.excludeTools, ["subagent", "delegate_neon"]);
+	assert.deepEqual(captured?.excludeTools, ["subagent", "subagent_stop", "delegate_neon", "bg_run", "bg_status", "bg_kill"]);
 	assert.equal(captured?.effort, "medium");
 	assert.equal(captured?.label, "reviewer");
 	assert.match(captured?.task ?? "", /<role name="reviewer">/);
