@@ -7,8 +7,9 @@
 - **마크다운 에이전트 정의**: 역할 프롬프트, 허용 도구 목록(`tools`), 모드(`read`/`write`), `effort`, `model`을 `.md` 파일로 관리합니다.
   - 사용자 전역: `~/.pi/agent/agents/*.md` (`$PI_CODING_AGENT_DIR/agents`)
   - 프로젝트 로컬: `<cwd>/.pi/agents/*.md` (신뢰된 프로젝트에서만 로드되며, 같은 이름이면 전역 정의를 덮어씁니다)
-  - 우선순위: 내장(`neon`) < 사용자 전역 < 프로젝트 로컬
-- **내장 `neon` 에이전트**: 역할 프롬프트 없이 모든 Pi 도구(`mode: write`)로 동작하는 범용 작업자입니다. 예전 `delegate_neon` 도구를 대체하며, 같은 이름의 `.md` 파일로 덮어쓸 수 있습니다.
+  - 우선순위: 내장(`neon`, `scout`, `reviewer`, `researcher`) < 사용자 전역 < 프로젝트 로컬
+- **내장 에이전트**: 별도 파일 없이 바로 쓸 수 있는 4개의 기본 에이전트(`neon`, `scout`, `reviewer`, `researcher`)를 제공합니다. 모든 내장 에이전트는 같은 이름의 `.md` 파일(사용자 전역 또는 프로젝트 로컬)로 덮어쓸 수 있습니다.
+- **읽기 전용 `git_diff` 도구 (`deferred`)**: 부모 모델에는 노출되지 않고 서브에이전트(예: `reviewer`)만 브리지를 통해 호출할 수 있는 읽기 전용 diff 도구를 등록합니다.
 - **에이전트별 도구 권한 제어**: `delegate-neon` MCP 브리지에서 에이전트가 선언한 Pi 도구만 노출합니다(`subagent` 재귀 호출은 항상 차단).
 - **병렬 실행**: `tasks` 배열로 최대 8개(동시 4개) 서브에이전트를 한 번에 팬아웃 실행하거나, 모델이 `subagent` 도구를 병렬 호출할 수 있습니다.
 - **대화 이어가기(`thread`)**: 이전 실행의 `thread` ID를 넘기면 역할 프롬프트를 중복 주입하지 않고 같은 Neon 대화를 이어갑니다.
@@ -69,11 +70,33 @@ effort: medium
 | `effort` | 생각 수준 (`low` \| `medium` \| `high` \| `xhigh` \| `max`) | `neon.json` 설정값 |
 | `model` | `agy` 모델 ID | `neon.json` 설정값 (`gemini-4-neon`) |
 
-## 도구 (`subagent`)
+## 내장 에이전트
+
+모든 내장 에이전트는 `~/.pi/agent/agents/<이름>.md` 또는 `<cwd>/.pi/agents/<이름>.md` 파일로 덮어쓸 수 있습니다.
+
+| 이름 | 도구 / 모드 | 용도 |
+|---|---|---|
+| `neon` | `mode: write` (모든 Pi 도구) | 역할 프롬프트 없는 범용 구현·조사 작업자 (예전 `delegate_neon` 대체) |
+| `scout` | `read`, `grep`, `find`, `ls` (`effort: low`) | 읽기 전용 코드베이스 정찰: 관련 파일, 핵심 코드, 데이터 흐름, 시작 지점 파악 |
+| `reviewer` | `read`, `grep`, `find`, `ls`, `git_diff` (`effort: high`) | `git_diff` 기반 코드 변경 사항, 계획, 제안 해법의 근거 중심 읽기 전용 리뷰 |
+| `researcher` | `read`, `web_search`, `fetch_content`, `get_search_content`, `source_check` (`effort: medium`) | 다각도 검색과 원출처 검증을 통한 웹 리서치 |
+
+## 도구 (`subagent`, `git_diff`)
+
+### `subagent`
 
 - **단일 실행**: `{ agent: "reviewer", task: "...", thread?: "...", effort?: "medium" }`
 - **병렬 실행**: `{ tasks: [{ agent: "reviewer", task: "..." }, { agent: "verifier", task: "..." }] }`
 - **동적 활성화**: `session_start` 및 `/subagents refresh` 시 `neon.json`의 `enabled`가 `false`이거나 `agy` 실행 파일을 찾지 못하면 `subagent` 도구를 자동으로 비활성화하며, 조건이 복구되면 다시 활성화합니다(사용자가 직접 비활성화한 상태는 유지).
+
+### `git_diff`
+
+- **`deferred` 노출**: `exposure: "deferred"`로 등록되어 부모 모델에는 선언되지 않으며, `git_diff` 권한이 있는 서브에이전트가 MCP 브리지를 통해서만 호출할 수 있습니다.
+- **읽기 전용**: 현재 작업 트리 변경 사항(`git diff`)과 추적되지 않은 파일 목록(`git ls-files --others --exclude-standard`)을 반환합니다. 50,000자를 초과하면 결과를 잘라내고 축약 안내를 붙입니다.
+- **파라미터**:
+  - `base` (선택, 기본값 `"HEAD"`): 작업 트리와 비교할 Git ref(브랜치, 커밋 등; `-`로 시작하는 값은 차단)
+  - `path` (선택): diff 및 untracked 파일 조회를 특정 경로로 제한
+  - `stat` (선택): 전체 패치 대신 `--stat` 요약만 반환
 
 ## 슬래시 명령
 

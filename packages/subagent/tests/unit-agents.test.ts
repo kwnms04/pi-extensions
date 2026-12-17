@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { describeAgentAccess, discoverAgents, parseAgentMarkdown } from "../src/agents.ts";
+import { BUILTIN_AGENTS, describeAgentAccess, discoverAgents, parseAgentMarkdown } from "../src/agents.ts";
 import { findBlockingAgentErrors, formatAgentCatalog } from "../src/index.ts";
 
 test("parseAgentMarkdown parses comma, inline array, block list, and empty tools", () => {
@@ -101,7 +101,7 @@ test("discoverAgents enforces project trust and lets project agents override use
 	const untrusted = discoverAgents({ cwd, projectTrusted: false, env });
 	assert.deepEqual(
 		untrusted.agents.map((a) => `${a.name}:${a.source}`),
-		["explorer:user", "neon:builtin", "reviewer:user"],
+		["explorer:user", "neon:builtin", "researcher:builtin", "reviewer:user", "scout:builtin"],
 	);
 	assert.equal(untrusted.projectDir, undefined);
 	assert.equal(untrusted.errors.length, 0);
@@ -109,7 +109,7 @@ test("discoverAgents enforces project trust and lets project agents override use
 	const trusted = discoverAgents({ cwd, projectTrusted: true, env });
 	assert.deepEqual(
 		trusted.agents.map((a) => `${a.name}:${a.source}`),
-		["explorer:user", "implementer:project", "neon:builtin", "reviewer:project"],
+		["explorer:user", "implementer:project", "neon:builtin", "researcher:builtin", "reviewer:project", "scout:builtin"],
 	);
 	const reviewer = trusted.agents.find((a) => a.name === "reviewer")!;
 	assert.equal(reviewer.description, "project reviewer");
@@ -233,7 +233,7 @@ test("broken project agent file evicts built-in neon and blocks execution instea
 	assert.equal(disc.agents.find((a) => a.name === "reviewer"), undefined);
 	assert.deepEqual(
 		disc.agents.map((a) => a.name),
-		["explorer"],
+		["explorer", "researcher", "scout"],
 	);
 	assert.equal(disc.errors.length, 2);
 
@@ -290,4 +290,56 @@ test("broken differently-named file targeting neon and unreadable errors block n
 	const overridden = discoverAgents({ cwd, projectTrusted: true, env });
 	assert.equal(overridden.agents.find((a) => a.name === "neon")?.mode, "read");
 	assert.deepEqual(findBlockingAgentErrors({ agent: "neon", task: "Inspect", effort: "low" }, overridden), []);
+});
+
+test("builtin agents expose expected tools and modes, and user .md overrides builtin reviewer", () => {
+	assert.deepEqual(
+		BUILTIN_AGENTS.map((a) => a.name),
+		["neon", "scout", "reviewer", "researcher"],
+	);
+
+	const root = mkdtempSync(join(tmpdir(), "subagent-builtins-"));
+	const agentDir = join(root, "pi-agent");
+	const env = { PI_CODING_AGENT_DIR: agentDir };
+
+	const baseline = discoverAgents({ env });
+	const byName = new Map(baseline.agents.map((a) => [a.name, a]));
+
+	const neon = byName.get("neon")!;
+	assert.equal(neon.source, "builtin");
+	assert.equal(neon.mode, "write");
+	assert.equal(neon.tools, undefined);
+	assert.equal(neon.systemPrompt, "");
+
+	const scout = byName.get("scout")!;
+	assert.equal(scout.source, "builtin");
+	assert.equal(scout.mode, "read");
+	assert.equal(scout.effort, "low");
+	assert.deepEqual(scout.tools, ["read", "grep", "find", "ls"]);
+
+	const reviewer = byName.get("reviewer")!;
+	assert.equal(reviewer.source, "builtin");
+	assert.equal(reviewer.mode, "read");
+	assert.equal(reviewer.effort, "high");
+	assert.deepEqual(reviewer.tools, ["read", "grep", "find", "ls", "git_diff"]);
+
+	const researcher = byName.get("researcher")!;
+	assert.equal(researcher.source, "builtin");
+	assert.equal(researcher.mode, "read");
+	assert.equal(researcher.effort, "medium");
+	assert.deepEqual(researcher.tools, ["read", "web_search", "fetch_content", "get_search_content", "source_check"]);
+
+	mkdirSync(join(agentDir, "agents"), { recursive: true });
+	writeFileSync(
+		join(agentDir, "agents", "reviewer.md"),
+		"---\nname: reviewer\ndescription: custom user reviewer\ntools: [read, grep]\neffort: medium\n---\nCustom review prompt.",
+	);
+
+	const overridden = discoverAgents({ env });
+	const customReviewer = overridden.agents.find((a) => a.name === "reviewer")!;
+	assert.equal(customReviewer.source, "user");
+	assert.equal(customReviewer.description, "custom user reviewer");
+	assert.deepEqual(customReviewer.tools, ["read", "grep"]);
+	assert.equal(customReviewer.effort, "medium");
+	assert.equal(customReviewer.systemPrompt, "Custom review prompt.");
 });

@@ -20,6 +20,7 @@ import {
 	describeAgentAccess,
 	discoverAgents,
 } from "./agents.ts";
+import { GIT_DIFF_PARAMS, GIT_DIFF_TOOL_NAME, runGitDiff } from "./git-diff.ts";
 import {
 	MAX_PARALLEL_TASKS,
 	runSubagents,
@@ -56,7 +57,7 @@ const SUBAGENT_PARAMS = Type.Object({
 
 const GUIDELINES = [
 	"Delegate implementation to the `subagent` tool by default. Do the work yourself only when it is trivial and cheaper than writing the task (a one-line fix, a rename).",
-	'Use agent "neon" for general implementation or investigation with all Pi tools; pick a role-specific agent from the catalog when one fits. Run single via `agent` + `task`, or parallel fan-out via `tasks`.',
+	'Use agent "neon" for implementation or general work with all Pi tools; use "scout" for read-only code recon, "reviewer" for read-only review of changes (it reads the diff itself via git_diff) or plans, and "researcher" for web research; prefer a matching custom agent from the catalog. Run single via `agent` + `task`, or parallel fan-out via `tasks`.',
 	"Subagents do not see this conversation or project rule files automatically. Give each a self-contained task with the goal, relevant file paths, project rules/constraints, and completion criteria.",
 	"Use parallel `tasks` for independent read-only investigations or multi-angle reviews; avoid running multiple write-capable subagents on overlapping files simultaneously.",
 	"Pass the returned `thread` id to continue the same subagent conversation; leave it out for unrelated work. After a write-capable subagent finishes, verify the changed files or run tests before reporting done: the report is a claim, the file list and command results are what the bridge observed.",
@@ -191,6 +192,31 @@ export default async function (pi: ExtensionAPI) {
 			pi.setActiveTools([...active, SUBAGENT_TOOL_NAME]);
 		}
 	};
+
+	pi.registerTool({
+		name: GIT_DIFF_TOOL_NAME,
+		label: "Git Diff",
+		description:
+			"Read-only git diff of the working tree against a base ref (default HEAD), plus untracked files. Use `stat: true` for an overview of large diffs and `path` to narrow to a file or directory.",
+		parameters: GIT_DIFF_PARAMS,
+		exposure: "deferred",
+		annotations: { readOnlyHint: true },
+		executionMode: "parallel",
+		async execute(_id, params, signal, _onUpdate, ctx) {
+			const res = await runGitDiff({
+				cwd: ctx.cwd,
+				base: params.base,
+				path: params.path,
+				stat: params.stat,
+				signal,
+			});
+			return {
+				content: [{ type: "text", text: res.text }],
+				details: { base: params.base ?? "HEAD", path: params.path, stat: !!params.stat },
+				isError: res.isError,
+			};
+		},
+	});
 
 	pi.registerTool({
 		name: SUBAGENT_TOOL_NAME,

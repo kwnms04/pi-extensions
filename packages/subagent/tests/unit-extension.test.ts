@@ -51,7 +51,7 @@ test("/subagents refresh re-enables subagent after /neon refresh deactivated it,
 		await withEnv({ PI_CODING_AGENT_DIR: agentDir, NEON_ENABLED: undefined, NEON_AGY_EXECUTABLE: undefined }, async () => {
 			writeFileSync(join(agentDir, "neon.json"), JSON.stringify({ enabled: true, executable: agy }));
 			let activeTools = ["read", "subagent"];
-			const registeredTools: { name: string }[] = [{ name: "read" }];
+			const registeredTools: { name: string; exposure?: string }[] = [{ name: "read" }];
 			const commands = new Map<string, (args: string, ctx: any) => Promise<void>>();
 			const sessionStartHandlers: Array<(ev: any, ctx: any) => void> = [];
 
@@ -60,7 +60,7 @@ test("/subagents refresh re-enables subagent after /neon refresh deactivated it,
 					if (event === "session_start") sessionStartHandlers.push(fn);
 				},
 				registerTool: (def: any) => {
-					registeredTools.push({ name: def.name });
+					registeredTools.push({ name: def.name, exposure: def.exposure });
 				},
 				registerCommand: (name: string, def: any) => {
 					commands.set(name, def.handler);
@@ -75,6 +75,9 @@ test("/subagents refresh re-enables subagent after /neon refresh deactivated it,
 			await registerNeon(piMock as any);
 			await registerSubagent(piMock as any);
 			await store[SHARED_NEON_KEY]?.refreshAgy();
+
+			const gitDiffTool = registeredTools.find((t) => t.name === "git_diff");
+			assert.equal(gitDiffTool?.exposure, "deferred");
 
 			const notifications: string[] = [];
 			const ctx = {
