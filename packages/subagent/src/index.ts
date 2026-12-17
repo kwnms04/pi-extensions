@@ -26,7 +26,7 @@ import {
 
 const EFFORT_SCHEMA = Type.Union(
 	EFFORTS.map((e) => Type.Literal(e)),
-	{ description: "Thinking level override; defaults to the agent or neon.json setting." },
+	{ description: "Thinking level. REQUIRED for every run (single: top-level; parallel: each task)." },
 );
 
 const TASK_ITEM_SCHEMA = Type.Object({

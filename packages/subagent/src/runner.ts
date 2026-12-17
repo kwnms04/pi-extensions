@@ -212,6 +212,7 @@ export async function runSubagents(opts: {
 		const name = item.agent?.trim();
 		if (!name) return fail(`Task #${i + 1} is missing an agent name.`, startedAt);
 		if (!item.task?.trim()) return fail(`Task #${i + 1} (${name}) is missing a task description.`, startedAt);
+		if (!item.effort) return fail(`Task #${i + 1} (${name}) is missing "effort" (low|medium|high|xhigh|max).`, startedAt);
 		const agent = byName.get(name);
 		if (!agent) return fail(`Unknown agent "${name}". ${availableHint}`, startedAt);
 		resolved.push({ agent, input: { ...item, agent: name } });
