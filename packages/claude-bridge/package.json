@@ -14,7 +14,6 @@
     "node": ">=22.19.0"
   },
   "scripts": {
-    "build": "esbuild src/index.ts --bundle --platform=node --format=esm --target=node22 --outfile=bundle/index.js --external:@earendil-works/pi-ai --external:@earendil-works/pi-coding-agent",
     "typecheck": "tsc --noEmit",
     "test:unit": "node --import tsx --test tests/unit-*.test.ts",
     "test:smoke": "node --import tsx tests/smoke.ts",

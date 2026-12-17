@@ -16,6 +16,7 @@ import { AsyncQueue } from "./async-queue.ts";
 export const MCP_SERVER = "bridge";
 const TOOL_PREFIX = `mcp__${MCP_SERVER}__`;
 const TOOL_USE_ID_META = "claudecode/toolUseId";
+const INTERRUPT_TIMEOUT_MS = 2_000;
 
 /** External Anthropic env vars stripped by default so the child claude uses subscription login. */
 export const STRIPPED_ANTHROPIC_ENV = ["ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"] as const;
@@ -57,6 +58,8 @@ export interface ClaudeEngineDeps {
 	onSession(session: EngineSession | undefined): void;
 	/** Test seam. */
 	query?: typeof query;
+	/** Test seam: ms to wait for graceful interrupt/exit before force-closing the CLI. */
+	interruptTimeoutMs?: number;
 }
 
 interface ActiveQuery {
@@ -80,16 +83,20 @@ interface ActiveQuery {
 	ended: Promise<void>;
 	interrupted: boolean;
 	violated: boolean;
+	closed: boolean;
 }
 
 export class ClaudeEngine {
 	session?: EngineSession;
 	private active?: ActiveQuery;
+	private runSeq = 0;
+	private lostTools?: { ids: Set<string>; message: string };
 
 	constructor(private deps: ClaudeEngineDeps) {}
 
 	setSession(session: EngineSession | undefined): void {
 		this.session = session;
+		this.lostTools = undefined;
 	}
 
 	stream(model: Model<any>, context: TranscriptContext, options?: SimpleStreamOptions): AssistantMessageEventStream {
@@ -103,6 +110,8 @@ export class ClaudeEngine {
 
 	/** Stop the running query, if any (session switch, shutdown). */
 	async cancel(reason: string): Promise<void> {
+		this.runSeq++;
+		this.lostTools = undefined;
 		const active = this.active;
 		if (!active) return;
 		await this.interrupt(active, reason);
@@ -114,26 +123,50 @@ export class ClaudeEngine {
 		const msgs = conversation(context.messages);
 		if (options?.cacheRetention === "none" || options?.disableContinuation) return this.runOneShot(writer, model, context, msgs, options);
 
-		const active = this.active;
-		if (active) {
+		if (this.active && !this.active.interrupted) {
 			const { results, users } = trailingInput(msgs);
-			if (results.some((r) => active.forwarded.has(r.toolCallId))) return this.continueQuery(active, writer, msgs, results, users, options);
+			if (results.some((r) => this.active!.forwarded.has(r.toolCallId))) return this.continueQuery(this.active, writer, msgs, results, users, options);
+		}
+
+		const seq = ++this.runSeq;
+		while (this.active) {
+			const active = this.active;
 			debug("claude: new turn while a query is still open; stopping it", { forwarded: [...active.forwarded] });
 			await this.interrupt(active, "Superseded by a new message");
+			if (options?.signal?.aborted) return writer.fail("aborted", "Aborted");
+			if (seq !== this.runSeq) return writer.fail("aborted", "Superseded by a new message");
 			await active.ended;
+			if (options?.signal?.aborted) return writer.fail("aborted", "Aborted");
+			if (seq !== this.runSeq) return writer.fail("aborted", "Superseded by a new message");
 		}
+
+		if (options?.signal?.aborted) return writer.fail("aborted", "Aborted");
+		if (seq !== this.runSeq) return writer.fail("aborted", "Superseded by a new message");
 
 		const plan = planTurn(msgs, this.session);
 		debug("claude plan", plan.kind, plan.kind === "replay" ? plan.reason : "");
 		if (plan.kind === "nothing") {
+			const { results } = trailingInput(msgs);
+			if (results.length) {
+				const lost = this.lostTools;
+				const matched = lost && results.some((r) => lost.ids.has(r.toolCallId));
+				this.lostTools = undefined;
+				if (this.session) {
+					this.session = undefined;
+					this.deps.onSession(undefined);
+				}
+				writer.fail("error", matched ? lost.message : "Claude Code session ended before receiving tool results.");
+				return;
+			}
 			writer.finish("stop");
 			return;
 		}
+		this.lostTools = undefined;
 		const prompt: SDKUserMessage["message"]["content"] =
 			plan.kind === "replay"
 				? [{ type: "text", text: `${HISTORY_PREAMBLE}\n\n<transcript>\n${transcriptText(plan.history)}\n</transcript>` }, ...toAnthropicBlocks(plan.prompt)]
 				: toAnthropicBlocks(plan.prompt);
-		await this.startQuery(writer, model, context, msgs, prompt, plan.kind === "resume" ? plan.sessionId : undefined, options);
+		this.startQuery(writer, model, context, msgs, prompt, plan.kind === "resume" ? plan.sessionId : undefined, options);
 	}
 
 	private continueQuery(active: ActiveQuery, writer: TurnWriter, msgs: ConversationMessage[], results: { toolCallId: string }[], users: UserMessage[], options?: SimpleStreamOptions): void {
@@ -153,7 +186,7 @@ export class ClaudeEngine {
 		if (users.length) active.input.push(sdkUser(toAnthropicBlocks(users)));
 	}
 
-	private async startQuery(writer: TurnWriter, model: Model<any>, context: TranscriptContext, msgs: ConversationMessage[], prompt: SDKUserMessage["message"]["content"], resume: string | undefined, options?: SimpleStreamOptions): Promise<void> {
+	private startQuery(writer: TurnWriter, model: Model<any>, context: TranscriptContext, msgs: ConversationMessage[], prompt: SDKUserMessage["message"]["content"], resume: string | undefined, options?: SimpleStreamOptions): void {
 		const config = this.deps.config();
 		const exe = this.deps.executable();
 		if (!exe) return writer.fail("error", "pi-bridge: claude executable not found.");
@@ -195,7 +228,7 @@ export class ClaudeEngine {
 		let endedResolve!: () => void;
 		active = {
 			q, input, model, out: writer, waiting: new Map(), results: new Map(), forwarded: new Set(), piMessages: msgs,
-			assistantIds: [], toolCallIds: [], stderr: [], interrupted: false, violated: false,
+			assistantIds: [], toolCallIds: [], stderr: [], interrupted: false, violated: false, closed: false,
 			ended: new Promise<void>((r) => (endedResolve = r)),
 		};
 		this.active = active;
@@ -232,22 +265,54 @@ export class ClaudeEngine {
 	}
 
 	private bindAbort(active: ActiveQuery, writer: TurnWriter, options?: SimpleStreamOptions): void {
-		options?.signal?.addEventListener("abort", () => {
+		const signal = options?.signal;
+		if (!signal) return;
+		if (signal.aborted) {
+			if (active.out === writer) void this.interrupt(active, "Aborted by user");
+			return;
+		}
+		signal.addEventListener("abort", () => {
 			if (active.out === writer) void this.interrupt(active, "Aborted by user");
 		}, { once: true });
+	}
+
+	private closeQuery(active: ActiveQuery): void {
+		if (active.closed) return;
+		active.closed = true;
+		active.input.close();
+		try {
+			active.q.close?.();
+		} catch (err) {
+			debug("claude close failed", String(err));
+		}
 	}
 
 	private async interrupt(active: ActiveQuery, reason: string): Promise<void> {
 		if (active.interrupted) return;
 		active.interrupted = true;
-		for (const [id, resolve] of active.waiting) resolve(mcpError(`Tool call cancelled: ${reason}.`));
+		for (const [, resolve] of active.waiting) resolve(mcpError(`Tool call cancelled: ${reason}.`));
 		active.waiting.clear();
 		active.out?.fail("aborted", reason);
 		active.out = null;
+
+		const timeoutMs = this.deps.interruptTimeoutMs ?? INTERRUPT_TIMEOUT_MS;
+		let timedOutResolve!: () => void;
+		const timedOut = new Promise<void>((r) => (timedOutResolve = r));
+		const timer = setTimeout(() => {
+			debug("claude interrupt timed out; closing query");
+			this.closeQuery(active);
+			timedOutResolve();
+		}, timeoutMs);
+		timer.unref?.();
+		void active.ended.finally(() => clearTimeout(timer));
+
 		try {
-			await active.q.interrupt();
+			const req = Promise.resolve(active.q.interrupt());
+			req.catch(() => {});
+			await Promise.race([req, active.ended, timedOut]);
 		} catch (err) {
 			debug("claude interrupt failed", String(err));
+			this.closeQuery(active);
 		}
 		active.input.close();
 	}
@@ -327,7 +392,7 @@ export class ClaudeEngine {
 					continue;
 				}
 				if (m.type === "result") {
-					if (m.subtype !== "success" || m.is_error) resultError = "result" in m && typeof m.result === "string" && m.result ? m.result : m.subtype === "success" ? "Claude Code reported an error" : ("errors" in m && m.errors?.join("\n")) || m.subtype;
+					if (m.subtype !== "success" || m.is_error) resultError = resultErrorMessage(m);
 					active.input.close();
 				}
 			}
@@ -337,14 +402,23 @@ export class ClaudeEngine {
 		} finally {
 			for (const [, resolve] of active.waiting) resolve(mcpError("Claude Code session ended."));
 			active.waiting.clear();
-			active.input.close();
+			this.closeQuery(active);
 			const out = active.out;
 			active.out = null;
 			if (out && !out.isClosed) {
 				if (active.interrupted) out.fail("aborted", "Aborted");
 				else out.fail("error", resultError ? `Claude Code: ${resultError}` : `Claude Code exited unexpectedly.${tail(active.stderr)}`);
 			}
-			if (active.sessionId && !active.violated && (!resultError || active.assistantIds.length > 0)) this.recordSession(active);
+			const lostTools = !active.interrupted && active.forwarded.size > 0;
+			if (lostTools) {
+				this.lostTools = {
+					ids: new Set(active.forwarded),
+					message: resultError
+						? `Claude Code exited before receiving tool results: ${resultError}`
+						: `Claude Code exited unexpectedly before receiving tool results.${tail(active.stderr)}`,
+				};
+			}
+			if (active.sessionId && !active.violated && !lostTools && (!resultError || active.assistantIds.length > 0)) this.recordSession(active);
 			// A resume target that no longer exists: drop it so the next turn replays history instead.
 			if (resume && resultError && /no conversation found|session.*not found/i.test(resultError)) {
 				this.session = undefined;
@@ -384,35 +458,59 @@ export class ClaudeEngine {
 			...(last?.role === "user" ? toAnthropicBlocks([last]) : []),
 		];
 		const abort = new AbortController();
-		options?.signal?.addEventListener("abort", () => abort.abort(), { once: true });
-		const q = (this.deps.query ?? query)({
-			prompt: (async function* () {
-				yield sdkUser(prompt);
-			})(),
-			options: {
-				cwd: this.deps.cwd(), model: model.id, pathToClaudeCodeExecutable: exe, systemPrompt: getCurrentSystemPrompt(context.messages),
-				tools: [], disallowedTools: DISALLOWED_BUILTIN_TOOLS, permissionMode: "dontAsk", strictMcpConfig: true, settingSources: [],
-				persistSession: false, maxTurns: 1, abortController: abort,
-				env: buildChildEnv(this.deps.config().env, { ENABLE_CLAUDEAI_MCP_SERVERS: "0", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1" }),
-			},
-		});
+		let q: Query | undefined;
+		let closed = false;
+		const closeOneShot = () => {
+			if (closed) return;
+			closed = true;
+			try {
+				q?.close?.();
+			} catch (err) {
+				debug("claude one-shot close failed", String(err));
+			}
+		};
+		const onAbort = () => {
+			abort.abort();
+			closeOneShot();
+		};
 		let text = "";
 		let error: string | undefined;
 		try {
+			options?.signal?.addEventListener("abort", onAbort, { once: true });
+			q = (this.deps.query ?? query)({
+				prompt: (async function* () {
+					yield sdkUser(prompt);
+				})(),
+				options: {
+					cwd: this.deps.cwd(), model: model.id, pathToClaudeCodeExecutable: exe, systemPrompt: getCurrentSystemPrompt(context.messages),
+					tools: [], disallowedTools: DISALLOWED_BUILTIN_TOOLS, permissionMode: "dontAsk", strictMcpConfig: true, settingSources: [],
+					persistSession: false, maxTurns: 1, abortController: abort,
+					env: buildChildEnv(this.deps.config().env, { ENABLE_CLAUDEAI_MCP_SERVERS: "0", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1" }),
+				},
+			});
 			for await (const m of q) {
 				if (m.type === "assistant" && !m.parent_tool_use_id) for (const b of m.message.content) if (b.type === "text") text += b.text;
-				if (m.type === "result" && (m.subtype !== "success" || m.is_error)) error = m.subtype;
+				if (m.type === "result" && (m.subtype !== "success" || m.is_error)) error = resultErrorMessage(m);
 			}
 		} catch (err) {
 			error = err instanceof Error ? err.message : String(err);
+		} finally {
+			options?.signal?.removeEventListener("abort", onAbort);
+			closeOneShot();
 		}
 		if (abort.signal.aborted) return writer.fail("aborted", "Aborted");
-		if (error && !text) return writer.fail("error", `Claude Code: ${error}`);
+		if (error) return writer.fail("error", `Claude Code: ${error}`);
 		const i = writer.openText();
 		writer.appendText(i, text);
 		writer.closeText(i);
 		writer.finish("stop");
 	}
+}
+
+function resultErrorMessage(m: Extract<SDKMessage, { type: "result" }>): string {
+	if ("result" in m && typeof m.result === "string" && m.result) return m.result;
+	if (m.subtype === "success") return "Claude Code reported an error";
+	return ("errors" in m && m.errors?.length ? m.errors.join("\n") : "") || m.subtype;
 }
 
 function tail(lines: string[]): string {

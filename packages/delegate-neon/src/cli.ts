@@ -1,17 +1,24 @@
 // Locating the agy executable and querying its version.
 import { execFile } from "node:child_process";
-import { accessSync, constants } from "node:fs";
+import { accessSync, constants, statSync } from "node:fs";
 import { delimiter, isAbsolute, join } from "node:path";
+
+function isExecutableFile(candidate: string): boolean {
+	try {
+		if (!statSync(candidate).isFile()) return false;
+		accessSync(candidate, constants.X_OK);
+		return true;
+	} catch {
+		return false;
+	}
+}
 
 export function findOnPath(names: string[], env: NodeJS.ProcessEnv = process.env): string | undefined {
 	for (const dir of (env.PATH ?? "").split(delimiter)) {
 		if (!dir) continue;
 		for (const name of names) {
 			const candidate = join(dir, name);
-			try {
-				accessSync(candidate, constants.X_OK);
-				return candidate;
-			} catch {}
+			if (isExecutableFile(candidate)) return candidate;
 		}
 	}
 	return undefined;
@@ -20,12 +27,7 @@ export function findOnPath(names: string[], env: NodeJS.ProcessEnv = process.env
 export function resolveExecutable(explicit: string | undefined, names: string[], env: NodeJS.ProcessEnv = process.env): string | undefined {
 	if (explicit) {
 		if (!isAbsolute(explicit)) return findOnPath([explicit], env);
-		try {
-			accessSync(explicit, constants.X_OK);
-			return explicit;
-		} catch {
-			return undefined;
-		}
+		return isExecutableFile(explicit) ? explicit : undefined;
 	}
 	return findOnPath(names, env);
 }

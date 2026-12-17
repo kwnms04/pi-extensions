@@ -243,8 +243,10 @@ export async function runSubagents(opts: {
 	}
 	const slots: Slot[] = resolved.map(({ agent }) => ({ agent: agent.name, state: "queued", step: "" }));
 
+	let lastEmitAt = 0;
 	const emitProgress = () => {
 		if (!onProgress) return;
+		lastEmitAt = Date.now();
 		const finished = slots.filter((s) => s.state !== "queued" && s.state !== "running").length;
 		const lines = [`Subagents: ${finished}/${slots.length} done (${formatElapsed(Date.now() - startedAt)})`];
 		for (let i = 0; i < slots.length; i++) {
@@ -261,38 +263,40 @@ export async function runSubagents(opts: {
 		onProgress(lines.join("\n"));
 	};
 
-	const ticker = onProgress ? setInterval(emitProgress, 1000) : undefined;
 	emitProgress();
 
-	let runs: SubagentRunItem[];
-	try {
-		runs = await mapWithConcurrency(resolved, opts.concurrency ?? MAX_CONCURRENCY, async ({ agent, input }, idx) => {
-			if (signal?.aborted) {
-				const ab = abortedResult(agent.name);
-				slots[idx].state = "aborted";
-				slots[idx].elapsedMs = 0;
-				emitProgress();
-				return { agent: agent.name, delegation: ab.details, isError: false };
-			}
-
-			slots[idx].state = "running";
-			slots[idx].startedAt = Date.now();
+	const runs = await mapWithConcurrency(resolved, opts.concurrency ?? MAX_CONCURRENCY, async ({ agent, input }, idx) => {
+		if (signal?.aborted) {
+			const ab = abortedResult(agent.name);
+			slots[idx].state = "aborted";
+			slots[idx].elapsedMs = 0;
 			emitProgress();
+			return { agent: agent.name, delegation: ab.details, isError: false };
+		}
 
-			const res = await runDelegate(deps, toDelegateParams(agent, input), host, signal, (text) => {
-				slots[idx].step = lastProgressStep(text);
-				emitProgress();
-			});
+		slots[idx].state = "running";
+		slots[idx].startedAt = Date.now();
+		emitProgress();
 
-			slots[idx].state = res.details.status;
-			slots[idx].elapsedMs = res.details.elapsedMs;
-			emitProgress();
+		const childProgress = onProgress
+			? (text: string) => {
+					const step = lastProgressStep(text);
+					if (step !== slots[idx].step) {
+						slots[idx].step = step;
+						emitProgress();
+					} else if (Date.now() - lastEmitAt >= 950) {
+						emitProgress();
+					}
+				}
+			: undefined;
+		const res = await runDelegate(deps, toDelegateParams(agent, input), host, signal, childProgress);
 
-			return { agent: agent.name, delegation: res.details, isError: res.isError };
-		});
-	} finally {
-		clearInterval(ticker);
-	}
+		slots[idx].state = res.details.status;
+		slots[idx].elapsedMs = res.details.elapsedMs;
+		emitProgress();
+
+		return { agent: agent.name, delegation: res.details, isError: res.isError };
+	});
 
 	const elapsedMs = Date.now() - startedAt;
 	const allFailed = runs.every((r) => r.isError);

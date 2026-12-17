@@ -51,7 +51,8 @@ export class ClaudeBridge {
 		const nextExe = config.enabled ? resolveExecutable(config.executable, ["claude"]) : undefined;
 		if (nextExe !== this.claudeExe) this.cachedModels = undefined;
 		this.claudeExe = nextExe;
-		debug("config", { config, sources, claudeExe: this.claudeExe });
+		const redactedEnv = Object.fromEntries(Object.entries(config.env).map(([k, v]) => [k, v ? "[redacted]" : ""]));
+		debug("config", { config: { ...config, env: redactedEnv }, sources, claudeExe: this.claudeExe });
 	}
 
 	claudeReady(): boolean {
@@ -171,6 +172,10 @@ export default async function (pi: ExtensionAPI) {
 		if (event.reason !== "startup" && event.reason !== "reload") await bridge.claude.cancel("Session changed");
 		if (event.reason === "new" || event.reason === "fork") bridge.reset(ctx);
 		else bridge.restore(ctx);
+	});
+	pi.on("session_tree", async (_event, ctx) => {
+		await bridge.claude.cancel("Session tree changed");
+		bridge.restore(ctx);
 	});
 	pi.on("message_end", (event) => {
 		const m = (event as { message?: { role?: string; provider?: string } }).message;

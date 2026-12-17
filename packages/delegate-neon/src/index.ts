@@ -2,14 +2,17 @@
 // `subagent` extension, plus `/neon` for status, model refresh, and explicit
 // `/neon install` / `/neon uninstall`. It registers no tool itself.
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { rmSync } from "node:fs";
 import { join } from "node:path";
 import { inspectNeonAgy, installNeonAgy, uninstallNeonAgy } from "./agent-file.ts";
-import { type AgyModel, fetchAgyModels, readAgyModelsCache, writeAgyModelsCache } from "./agy-models.ts";
+import { type AgyModel, type AgyModelsCache, fetchAgyModels, readAgyModelsCache, writeAgyModelsCache } from "./agy-models.ts";
 import { resolveExecutable, runVersion } from "./cli.ts";
 import { type ConfigSource, loadConfig, type NeonConfig, piAgentDir } from "./config.ts";
 import { debug, setDebug } from "./debug.ts";
 
 type AgyStatus = { state: "unknown" } | { state: "ok"; fetchedAt: number } | { state: "signed-out" } | { state: "error"; error: string };
+type ExeAgyModelsCache = AgyModelsCache & { executable?: string };
+const SUBAGENT_TOOL_NAME = "subagent";
 
 export class NeonExtension {
 	config!: NeonConfig;
@@ -24,15 +27,30 @@ export class NeonExtension {
 		return join(piAgentDir(), "delegate-neon", "agy-models.json");
 	}
 
+	private clearCache(): void {
+		try {
+			rmSync(this.cachePath, { force: true });
+		} catch (err) {
+			debug("agy cache delete failed", String(err));
+		}
+	}
+
 	loadConfig(ctx?: ExtensionContext): void {
 		const { config, sources } = loadConfig({ cwd: ctx?.cwd ?? process.cwd(), projectTrusted: ctx?.isProjectTrusted() ?? false });
 		this.config = config;
 		this.sources = sources;
 		setDebug(config.debug);
+		const prevExe = this.agyExe;
 		this.agyExe = config.enabled ? resolveExecutable(config.executable, ["agy", "antigravity"]) : undefined;
-		if (!this.agyAvailable) {
-			const cached = readAgyModelsCache(this.cachePath);
-			if (cached) {
+		if (this.agyExe !== prevExe) {
+			this.agyAvailable = undefined;
+			this.agyStatus = { state: "unknown" };
+			this.refreshing = undefined;
+			if (prevExe) this.clearCache();
+		}
+		if (this.agyExe && !this.agyAvailable && this.agyStatus.state !== "signed-out") {
+			const cached = readAgyModelsCache(this.cachePath) as ExeAgyModelsCache | undefined;
+			if (cached && cached.executable === this.agyExe) {
 				this.agyAvailable = cached.models;
 				this.agyStatus = { state: "ok", fetchedAt: cached.fetchedAt };
 			}
@@ -48,23 +66,39 @@ export class NeonExtension {
 
 	/** Refresh the agy model list in the background. */
 	refreshAgy(): Promise<void> {
-		if (!this.agyExe) return Promise.resolve();
-		this.refreshing ??= fetchAgyModels(this.agyExe)
-			.then((result) => {
-				if (result.ok) {
-					const fetchedAt = Date.now();
-					this.agyAvailable = result.models;
-					this.agyStatus = { state: "ok", fetchedAt };
-					try {
-						writeAgyModelsCache(this.cachePath, { fetchedAt, models: result.models });
-					} catch (err) {
-						debug("agy cache write failed", String(err));
+		const exe = this.agyExe;
+		if (!exe) {
+			this.agyAvailable = undefined;
+			this.agyStatus = { state: "unknown" };
+			return Promise.resolve();
+		}
+		if (!this.refreshing) {
+			const pending = fetchAgyModels(exe)
+				.then((result) => {
+					if (this.agyExe !== exe) return;
+					if (result.ok) {
+						const fetchedAt = Date.now();
+						this.agyAvailable = result.models;
+						this.agyStatus = { state: "ok", fetchedAt };
+						try {
+							const cache: ExeAgyModelsCache = { fetchedAt, models: result.models, executable: exe };
+							writeAgyModelsCache(this.cachePath, cache);
+						} catch (err) {
+							debug("agy cache write failed", String(err));
+						}
+					} else if (result.signedOut) {
+						this.agyAvailable = undefined;
+						this.agyStatus = { state: "signed-out" };
+						this.clearCache();
+					} else {
+						this.agyStatus = { state: "error", error: result.error };
 					}
-				} else this.agyStatus = result.signedOut ? { state: "signed-out" } : { state: "error", error: result.error };
-			})
-			.finally(() => {
-				this.refreshing = undefined;
-			});
+				})
+				.finally(() => {
+					if (this.refreshing === pending) this.refreshing = undefined;
+				});
+			this.refreshing = pending;
+		}
 		return this.refreshing;
 	}
 
@@ -131,6 +165,21 @@ export function getSharedNeonExtension(): NeonExtension {
 
 export default async function (pi: ExtensionAPI) {
 	const neon = getSharedNeonExtension();
+	let deactivatedSubagent = false;
+	const syncSubagentTool = (wasAvailable: boolean) => {
+		const shouldEnable = neon.config.enabled && !!neon.agyExe;
+		const active = pi.getActiveTools();
+		const hasTool = active.includes(SUBAGENT_TOOL_NAME);
+		if (!shouldEnable && hasTool) {
+			deactivatedSubagent = true;
+			pi.setActiveTools(active.filter((t) => t !== SUBAGENT_TOOL_NAME));
+		} else if (shouldEnable && !hasTool && (deactivatedSubagent || !wasAvailable)) {
+			deactivatedSubagent = false;
+			if (pi.getAllTools().some((t) => t.name === SUBAGENT_TOOL_NAME)) {
+				pi.setActiveTools([...active, SUBAGENT_TOOL_NAME]);
+			}
+		}
+	};
 
 	pi.on("session_start", (_event, ctx) => {
 		neon.cwd = ctx.cwd;
@@ -163,7 +212,10 @@ export default async function (pi: ExtensionAPI) {
 				return;
 			}
 			if (cmd === "refresh") {
+				const wasAvailable = neon.config.enabled && !!neon.agyExe;
+				neon.cwd = ctx.cwd;
 				neon.loadConfig(ctx);
+				syncSubagentTool(wasAvailable);
 				await neon.refreshAgy();
 			}
 			ctx.ui.notify(await neon.status(), "info");

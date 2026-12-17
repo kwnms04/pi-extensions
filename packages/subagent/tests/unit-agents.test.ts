@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { describeAgentAccess, discoverAgents, parseAgentMarkdown } from "../src/agents.ts";
+import { findBlockingAgentErrors, formatAgentCatalog } from "../src/index.ts";
 
 test("parseAgentMarkdown parses comma, inline array, block list, and empty tools", () => {
 	const comma = parseAgentMarkdown(
@@ -115,4 +116,178 @@ test("discoverAgents enforces project trust and lets project agents override use
 	assert.deepEqual(reviewer.tools, ["read", "grep", "find"]);
 	assert.equal(trusted.errors.length, 1);
 	assert.match(trusted.errors[0].filePath, /broken\.md$/);
+});
+
+test("parseAgentMarkdown handles inline # comments and blank tools:", () => {
+	const inlineComments = parseAgentMarkdown(
+		`---
+name: reviewer # main reviewer
+description: "C# / F# reviewer" # quoted # preserved
+mode: read # read-only
+effort: high # deep check
+model: gemini-4-neon # default model
+tools: [read, grep] # allowed tools
+---
+Review carefully.
+`,
+		"/tmp/reviewer.md",
+		"project",
+	);
+	assert.equal(inlineComments.ok, true);
+	if (inlineComments.ok) {
+		assert.equal(inlineComments.agent.name, "reviewer");
+		assert.equal(inlineComments.agent.description, "C# / F# reviewer");
+		assert.equal(inlineComments.agent.mode, "read");
+		assert.equal(inlineComments.agent.effort, "high");
+		assert.equal(inlineComments.agent.model, "gemini-4-neon");
+		assert.deepEqual(inlineComments.agent.tools, ["read", "grep"]);
+	}
+
+	const blockComments = parseAgentMarkdown(
+		`---
+name: verifier
+description: Don't miss C# issues # inline comment
+tools: # block list follows
+  - read # read files
+  - "bash" # run tests
+---
+Verify.
+`,
+		"/tmp/verifier.md",
+		"user",
+	);
+	assert.equal(blockComments.ok, true);
+	if (blockComments.ok) {
+		assert.equal(blockComments.agent.description, "Don't miss C# issues");
+		assert.deepEqual(blockComments.agent.tools, ["read", "bash"]);
+	}
+
+	const blankTools = parseAgentMarkdown(
+		`---
+name: builder
+tools:
+mode: write
+---
+Build.
+`,
+		"/tmp/builder.md",
+		"project",
+	);
+	assert.equal(blankTools.ok, true);
+	if (blankTools.ok) {
+		assert.equal(blankTools.agent.tools, undefined);
+		assert.equal(blankTools.agent.mode, "write");
+		assert.equal(describeAgentAccess(blankTools.agent), "mode: write");
+	}
+
+	const blankToolsComment = parseAgentMarkdown(
+		`---
+name: builder2
+mode: write
+tools: # inherit from mode
+---
+Build.
+`,
+		"/tmp/builder2.md",
+		"project",
+	);
+	assert.equal(blankToolsComment.ok, true);
+	if (blankToolsComment.ok) {
+		assert.equal(blankToolsComment.agent.tools, undefined);
+		assert.equal(blankToolsComment.agent.mode, "write");
+	}
+
+	const emptyArrayComment = parseAgentMarkdown(
+		`---
+name: thinker
+tools: [] # explicitly no tools
+---
+Think.
+`,
+		"/tmp/thinker.md",
+		"user",
+	);
+	assert.equal(emptyArrayComment.ok, true);
+	if (emptyArrayComment.ok) {
+		assert.deepEqual(emptyArrayComment.agent.tools, []);
+		assert.equal(describeAgentAccess(emptyArrayComment.agent), "tools: none");
+	}
+});
+
+test("broken project agent file evicts built-in neon and blocks execution instead of falling back", () => {
+	const root = mkdtempSync(join(tmpdir(), "subagent-broken-neon-"));
+	const agentDir = join(root, "pi-agent");
+	const cwd = join(root, "project");
+	mkdirSync(join(agentDir, "agents"), { recursive: true });
+	mkdirSync(join(cwd, ".pi", "agents"), { recursive: true });
+	const env = { PI_CODING_AGENT_DIR: agentDir };
+
+	// User defines a write-capable reviewer; project tries to override both neon and reviewer with broken files.
+	writeFileSync(join(agentDir, "agents", "reviewer.md"), "---\nname: reviewer\nmode: write\n---\nUser reviewer.");
+	writeFileSync(join(cwd, ".pi", "agents", "neon.md"), "---\nmode: readonly\n---\nRead-only neon.");
+	writeFileSync(join(cwd, ".pi", "agents", "reviewer.md"), "---\nmode: read\nunclosed");
+	writeFileSync(join(cwd, ".pi", "agents", "explorer.md"), "---\nname: explorer\nmode: read\n---\nExplore.");
+
+	const disc = discoverAgents({ cwd, projectTrusted: true, env });
+	assert.equal(disc.agents.find((a) => a.name === "neon"), undefined);
+	assert.equal(disc.agents.find((a) => a.name === "reviewer"), undefined);
+	assert.deepEqual(
+		disc.agents.map((a) => a.name),
+		["explorer"],
+	);
+	assert.equal(disc.errors.length, 2);
+
+	const neonBlocking = findBlockingAgentErrors({ agent: "neon", task: "Inspect", effort: "low" }, disc);
+	assert.equal(neonBlocking.length, 1);
+	assert.match(neonBlocking[0].filePath, /neon\.md$/);
+
+	const parallelBlocking = findBlockingAgentErrors(
+		{ tasks: [{ agent: "explorer", task: "A", effort: "low" }, { agent: "reviewer", task: "B", effort: "low" }] },
+		disc,
+	);
+	assert.equal(parallelBlocking.length, 1);
+	assert.match(parallelBlocking[0].filePath, /reviewer\.md$/);
+
+	// Unrelated valid agent is not blocked by named errors for other agents.
+	assert.deepEqual(findBlockingAgentErrors({ agent: "explorer", task: "Explore", effort: "low" }, disc), []);
+
+	// Catalog must not advertise evicted built-in neon and must surface broken files.
+	const catalog = formatAgentCatalog(disc.agents, disc.errors);
+	assert.doesNotMatch(catalog, /- neon \[builtin\]/);
+	assert.match(catalog, /neon\.md/);
+});
+
+test("broken differently-named file targeting neon and unreadable errors block neon", () => {
+	const root = mkdtempSync(join(tmpdir(), "subagent-broken-alias-"));
+	const agentDir = join(root, "pi-agent");
+	const cwd = join(root, "project");
+	mkdirSync(join(agentDir, "agents"), { recursive: true });
+	mkdirSync(join(cwd, ".pi", "agents"), { recursive: true });
+	const env = { PI_CODING_AGENT_DIR: agentDir };
+
+	// Different filename, explicit `name: neon`, unclosed frontmatter.
+	writeFileSync(join(cwd, ".pi", "agents", "strict-override.md"), "---\nname: neon # restrict\nmode: read\nno closing fence");
+
+	const disc = discoverAgents({ cwd, projectTrusted: true, env });
+	assert.equal(disc.agents.find((a) => a.name === "neon"), undefined);
+	const blocking = findBlockingAgentErrors({ agent: "neon", task: "Inspect", effort: "low" }, disc);
+	assert.equal(blocking.length, 1);
+	assert.match(blocking[0].filePath, /strict-override\.md$/);
+
+	// Unreadable project file/dir error (agentName unknown) fails closed for built-in neon.
+	const unknownNameBlocking = findBlockingAgentErrors(
+		{ agent: "neon", task: "Inspect", effort: "low" },
+		{
+			agents: [{ name: "neon", description: "", mode: "write", systemPrompt: "", source: "builtin", filePath: "(builtin)" }],
+			errors: [{ filePath: "/p/.pi/agents/unreadable.md", error: "EACCES", source: "project" }],
+		},
+	);
+	assert.equal(unknownNameBlocking.length, 1);
+
+	// Valid project neon overrides a broken user neon.md cleanly.
+	writeFileSync(join(agentDir, "agents", "neon.md"), "---\nmode: broken\n---\n");
+	writeFileSync(join(cwd, ".pi", "agents", "strict-override.md"), "---\nname: neon\nmode: read\n---\nSafe neon.");
+	const overridden = discoverAgents({ cwd, projectTrusted: true, env });
+	assert.equal(overridden.agents.find((a) => a.name === "neon")?.mode, "read");
+	assert.deepEqual(findBlockingAgentErrors({ agent: "neon", task: "Inspect", effort: "low" }, overridden), []);
 });

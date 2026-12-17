@@ -6,6 +6,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync 
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { resolveExecutable } from "./cli.ts";
 
 export const WORKER_AGENT = "pi-neon-worker";
 export const LEGACY_WORKER_AGENT_WEB = "pi-neon-worker-web";
@@ -24,15 +25,10 @@ export function workerAgentPath(configDir = agyConfigDir()): string {
 	return join(configDir, "agents", WORKER_AGENT, "agent.md");
 }
 
-/** Locate the standalone `mcp-shim.mjs` (falling back to bundled `mcp-shim.js` if present). */
+/** Locate the standalone `mcp-shim.mjs`. */
 export function resolveShimPath(fromUrl: string = import.meta.url): string {
 	const here = dirname(fileURLToPath(fromUrl));
-	for (const candidate of [
-		join(here, "mcp-shim.mjs"),
-		join(here, "..", "src", "mcp-shim.mjs"),
-		join(here, "mcp-shim.js"),
-		join(here, "..", "bundle", "mcp-shim.js"),
-	]) {
+	for (const candidate of [join(here, "mcp-shim.mjs"), join(here, "..", "src", "mcp-shim.mjs")]) {
 		if (existsSync(candidate)) return candidate;
 	}
 	return join(here, "mcp-shim.mjs");
@@ -155,10 +151,11 @@ export function inspectNeonAgy(opts: { configDir?: string; shimPath?: string } =
 	const entry = parsed.servers[MCP_SERVER_NAME];
 	const mcpEntryPresent = !!entry;
 	const args = Array.isArray(entry?.args) ? entry.args : [];
+	const command = typeof entry?.command === "string" ? entry.command.trim() : "";
 	const mcpInstalled =
 		shimExists &&
-		typeof entry?.command === "string" &&
-		entry.command.length > 0 &&
+		command.length > 0 &&
+		!!resolveExecutable(command, []) &&
 		args.length === 1 &&
 		args[0] === shimPath;
 	const otherMcpServers = Object.keys(parsed.servers).filter((k) => k !== MCP_SERVER_NAME);

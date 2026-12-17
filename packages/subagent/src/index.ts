@@ -11,16 +11,20 @@ import {
 	piToolHost,
 	resolveShimPath,
 } from "delegate-neon/engine";
-import { existsSync } from "node:fs";
-import { createRequire } from "node:module";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { Type } from "typebox";
-import { type AgentConfig, describeAgentAccess, discoverAgents } from "./agents.ts";
+import {
+	type AgentConfig,
+	type AgentLoadError,
+	type AgentSource,
+	type DiscoveryResult,
+	describeAgentAccess,
+	discoverAgents,
+} from "./agents.ts";
 import {
 	MAX_PARALLEL_TASKS,
 	runSubagents,
 	SUBAGENT_TOOL_NAME,
+	type SubagentParams,
 	type SubagentRunDetails,
 } from "./runner.ts";
 
@@ -58,34 +62,65 @@ const GUIDELINES = [
 	"Pass the returned `thread` id to continue the same subagent conversation; leave it out for unrelated work. After a write-capable subagent finishes, verify the changed files or run tests before reporting done: the report is a claim, the file list and command results are what the bridge observed.",
 ];
 
-/** Locate delegate-neon's standalone `mcp-shim.mjs` so both extensions share one agy MCP registration. */
-export function resolveDelegateNeonShim(fromUrl: string = import.meta.url): string {
-	try {
-		const req = createRequire(fromUrl);
-		const pkgJson = req.resolve("delegate-neon/package.json");
-		const srcShim = join(dirname(pkgJson), "src", "mcp-shim.mjs");
-		if (existsSync(srcShim)) return srcShim;
-		return join(dirname(pkgJson), "bundle", "mcp-shim.js");
-	} catch {}
-	const here = dirname(fileURLToPath(fromUrl));
-	const sibling = join(here, "..", "..", "delegate-neon", "src", "mcp-shim.mjs");
-	if (existsSync(sibling) || existsSync(join(here, "..", "..", "delegate-neon", "package.json"))) {
-		return sibling;
+const SOURCE_RANK: Record<AgentSource, number> = { builtin: 0, user: 1, project: 2 };
+
+/** Return agent load errors that block any agent requested in `params`. */
+export function findBlockingAgentErrors(
+	params: SubagentParams,
+	discovery: Pick<DiscoveryResult, "agents" | "errors">,
+): AgentLoadError[] {
+	if (!discovery.errors.length) return [];
+	const requested = new Set<string>();
+	if (params.agent?.trim()) requested.add(params.agent.trim());
+	if (Array.isArray(params.tasks)) {
+		for (const item of params.tasks) {
+			if (item.agent?.trim()) requested.add(item.agent.trim());
+		}
 	}
-	return resolveShimPath(fromUrl);
+	if (!requested.size) return [];
+
+	const byName = new Map(discovery.agents.map((a) => [a.name, a]));
+	return discovery.errors.filter((err) => {
+		const errRank = err.source ? SOURCE_RANK[err.source] : SOURCE_RANK.project;
+		if (!err.agentName) {
+			for (const name of requested) {
+				const loaded = byName.get(name);
+				if (!loaded || SOURCE_RANK[loaded.source] <= errRank) return true;
+			}
+			return false;
+		}
+		if (!requested.has(err.agentName)) return false;
+		const loaded = byName.get(err.agentName);
+		return !loaded || SOURCE_RANK[loaded.source] <= errRank;
+	});
 }
 
-export function formatAgentCatalog(agents: readonly AgentConfig[]): string {
+function formatAgentMeta(agent: AgentConfig): string {
+	return [
+		describeAgentAccess(agent),
+		agent.effort ? `effort: ${agent.effort}` : "",
+		agent.model ? `model: ${agent.model}` : "",
+	]
+		.filter(Boolean)
+		.join(", ");
+}
+
+export function formatAgentCatalog(agents: readonly AgentConfig[], errors?: readonly AgentLoadError[]): string {
+	const lines: string[] = [];
 	if (!agents.length) {
-		return "No subagent definitions found yet. Add markdown files in `.pi/agents/*.md` (trusted projects) or `~/.pi/agent/agents/*.md`.";
+		lines.push(
+			"No subagent definitions found yet. Add markdown files in `.pi/agents/*.md` (trusted projects) or `~/.pi/agent/agents/*.md`.",
+		);
+	} else {
+		lines.push("Available subagents for the `subagent` tool:");
+		for (const a of agents) {
+			const desc = a.description ? `: ${a.description}` : "";
+			lines.push(`- ${a.name} [${a.source}] (${formatAgentMeta(a)})${desc}`);
+		}
 	}
-	const lines = ["Available subagents for the `subagent` tool:"];
-	for (const a of agents) {
-		const meta = [describeAgentAccess(a), a.effort ? `effort: ${a.effort}` : "", a.model ? `model: ${a.model}` : ""]
-			.filter(Boolean)
-			.join(", ");
-		const desc = a.description ? `: ${a.description}` : "";
-		lines.push(`- ${a.name} [${a.source}] (${meta})${desc}`);
+	if (errors?.length) {
+		lines.push("Broken subagent definitions (fix before using):");
+		for (const e of errors) lines.push(`- ${e.filePath}: ${e.error}`);
 	}
 	return lines.join("\n");
 }
@@ -103,10 +138,7 @@ function formatStatus(ctx: ExtensionContext, neon: NeonExtension, shimPath: stri
 	if (discovery.agents.length) {
 		lines.push(`agents (${discovery.agents.length}):`);
 		for (const a of discovery.agents) {
-			const meta = [describeAgentAccess(a), a.effort ? `effort: ${a.effort}` : "", a.model ? `model: ${a.model}` : ""]
-				.filter(Boolean)
-				.join(", ");
-			lines.push(`  - ${a.name} [${a.source}] (${meta})${a.description ? ` — ${a.description}` : ""}`);
+			lines.push(`  - ${a.name} [${a.source}] (${formatAgentMeta(a)})${a.description ? ` — ${a.description}` : ""}`);
 		}
 	} else {
 		lines.push("agents: none found");
@@ -139,7 +171,7 @@ function formatStatus(ctx: ExtensionContext, neon: NeonExtension, shimPath: stri
 
 export default async function (pi: ExtensionAPI) {
 	const neon = getSharedNeonExtension();
-	const shimPath = resolveDelegateNeonShim();
+	const shimPath = resolveShimPath();
 
 	const deps: DelegateDeps = {
 		config: () => neon.config,
@@ -149,16 +181,13 @@ export default async function (pi: ExtensionAPI) {
 		shimPath,
 	};
 
-	let deactivatedByConfig = false;
-	const syncToolActive = () => {
+	const syncToolActive = (wasAvailable: boolean) => {
 		const shouldEnable = neon.config.enabled && !!neon.agyExe;
 		const active = pi.getActiveTools();
 		const hasTool = active.includes(SUBAGENT_TOOL_NAME);
 		if (!shouldEnable && hasTool) {
-			deactivatedByConfig = true;
 			pi.setActiveTools(active.filter((t) => t !== SUBAGENT_TOOL_NAME));
-		} else if (shouldEnable && !hasTool && deactivatedByConfig) {
-			deactivatedByConfig = false;
+		} else if (shouldEnable && !hasTool && !wasAvailable) {
 			pi.setActiveTools([...active, SUBAGENT_TOOL_NAME]);
 		}
 	};
@@ -173,10 +202,19 @@ export default async function (pi: ExtensionAPI) {
 		parameters: SUBAGENT_PARAMS,
 		executionMode: "parallel",
 		async execute(_id, params, signal, onUpdate, ctx) {
-			const { agents } = discoverAgents({ cwd: ctx.cwd, projectTrusted: ctx.isProjectTrusted() });
+			const discovery = discoverAgents({ cwd: ctx.cwd, projectTrusted: ctx.isProjectTrusted() });
+			const blocking = findBlockingAgentErrors(params, discovery);
+			if (blocking.length) {
+				const detail = blocking.map((e) => `- ${e.filePath}: ${e.error}`).join("\n");
+				return {
+					content: [{ type: "text", text: `subagent error: Failed to load agent definition:\n${detail}` }],
+					details: { mode: params.tasks ? "parallel" : "single", runs: [], elapsedMs: 0 } as SubagentRunDetails,
+					isError: true,
+				};
+			}
 			const r = await runSubagents({
 				params,
-				agents,
+				agents: discovery.agents,
 				deps: { ...deps, cwd: () => ctx.cwd },
 				host: piToolHost(ctx),
 				signal,
@@ -187,16 +225,17 @@ export default async function (pi: ExtensionAPI) {
 	});
 
 	pi.on("session_start", (_event, ctx) => {
+		const wasAvailable = neon.config.enabled && !!neon.agyExe;
 		neon.cwd = ctx.cwd;
 		neon.loadConfig(ctx);
-		syncToolActive();
+		syncToolActive(wasAvailable);
 	});
 
 	pi.on("before_agent_start", (event, ctx) => {
 		if (!neon.config.enabled || !neon.agyExe) return;
 		if (!pi.getActiveTools().includes(SUBAGENT_TOOL_NAME)) return;
-		const { agents } = discoverAgents({ cwd: ctx.cwd, projectTrusted: ctx.isProjectTrusted() });
-		const catalog = formatAgentCatalog(agents);
+		const { agents, errors } = discoverAgents({ cwd: ctx.cwd, projectTrusted: ctx.isProjectTrusted() });
+		const catalog = formatAgentCatalog(agents, errors);
 		return { systemPrompt: `${event.systemPrompt}\n\n${catalog}` };
 	});
 
@@ -217,8 +256,9 @@ export default async function (pi: ExtensionAPI) {
 				return;
 			}
 			if (cmd === "refresh") {
+				const wasAvailable = neon.config.enabled && !!neon.agyExe;
 				neon.loadConfig(ctx);
-				syncToolActive();
+				syncToolActive(wasAvailable);
 				await neon.refreshAgy();
 			}
 			ctx.ui.notify(formatStatus(ctx, neon, shimPath), "info");

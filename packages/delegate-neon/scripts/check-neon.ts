@@ -1,5 +1,5 @@
 // Live check of delegate_neon against the real agy + real Pi coding tools (uses a little Gemini quota).
-// Run: npm run check:neon -w delegate-neon (after `npm run build -w delegate-neon`).
+// Run: npm run check:neon -w delegate-neon.
 // Restores ~/.gemini/config/mcp_config.json and agents if it had to install temporarily.
 import { createCodingTools } from "@earendil-works/pi-coding-agent";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";

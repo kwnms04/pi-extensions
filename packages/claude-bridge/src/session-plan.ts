@@ -46,7 +46,7 @@ export function planTurn(msgs: readonly ConversationMessage[], session: EngineSe
 	const tools = new Set(session.toolCallIds);
 	for (const m of head.slice(session.cursor)) {
 		const known =
-			(m.role === "assistant" && ((!!m.responseId && assistants.has(m.responseId)) || isEmptyFailure(m))) || (m.role === "toolResult" && tools.has(m.toolCallId));
+			(m.role === "assistant" && ((!!m.responseId && assistants.has(m.responseId)) || isEmptyFailure(m))) || (m.role === "toolResult" && m.isError && tools.has(m.toolCallId));
 		if (!known) return { kind: "replay", history: head, prompt, reason: `unexpected ${m.role} message after the engine session` };
 	}
 	return { kind: "resume", sessionId: session.sessionId, prompt };

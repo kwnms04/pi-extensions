@@ -1,19 +1,26 @@
 // Locating the claude executable and checking that it looks usable.
 // Never reads credential contents: login presence is existence-only.
 import { execFile } from "node:child_process";
-import { accessSync, constants, existsSync, readFileSync } from "node:fs";
+import { accessSync, constants, existsSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, isAbsolute, join } from "node:path";
+
+function isExecutableFile(filePath: string): boolean {
+	try {
+		if (!statSync(filePath).isFile()) return false;
+		accessSync(filePath, constants.X_OK);
+		return true;
+	} catch {
+		return false;
+	}
+}
 
 export function findOnPath(names: string[], env: NodeJS.ProcessEnv = process.env): string | undefined {
 	for (const dir of (env.PATH ?? "").split(delimiter)) {
 		if (!dir) continue;
 		for (const name of names) {
 			const candidate = join(dir, name);
-			try {
-				accessSync(candidate, constants.X_OK);
-				return candidate;
-			} catch {}
+			if (isExecutableFile(candidate)) return candidate;
 		}
 	}
 	return undefined;
@@ -22,12 +29,7 @@ export function findOnPath(names: string[], env: NodeJS.ProcessEnv = process.env
 export function resolveExecutable(explicit: string | undefined, names: string[], env: NodeJS.ProcessEnv = process.env): string | undefined {
 	if (explicit) {
 		if (!isAbsolute(explicit)) return findOnPath([explicit], env);
-		try {
-			accessSync(explicit, constants.X_OK);
-			return explicit;
-		} catch {
-			return undefined;
-		}
+		return isExecutableFile(explicit) ? explicit : undefined;
 	}
 	return findOnPath(names, env);
 }

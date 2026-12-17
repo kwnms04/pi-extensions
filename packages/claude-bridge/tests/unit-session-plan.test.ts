@@ -35,6 +35,13 @@ test("aborted tool results of the last query are skipped", () => {
 	assert.equal(plan.kind, "resume");
 });
 
+test("successful tool results after the cursor force a replay", () => {
+	const covered = [user(1)];
+	const okResult = { ...result(3, "t1"), isError: false } as ConversationMessage;
+	const plan = planTurn([...covered, asst(2, "r1"), okResult, user(4)], session(covered, { toolCallIds: ["t1"] }));
+	assert.equal(plan.kind, "replay");
+});
+
 test("Pi's own empty aborted reply is skipped", () => {
 	const covered = [user(1)];
 	const piAborted = { role: "assistant", content: [], api: "pi-bridge", provider: "bridge", model: "claude-x", usage: {} as any, stopReason: "aborted", errorMessage: "This operation was aborted", timestamp: 4 } as ConversationMessage;

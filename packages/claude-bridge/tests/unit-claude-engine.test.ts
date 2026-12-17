@@ -294,3 +294,237 @@ test("child env strips external Anthropic vars by default and applies config.env
 		}
 	}
 });
+
+test("mid-tool CLI exit fails the tool-result turn instead of returning empty stop, and next user turn replays", async () => {
+	const calls: { options: any; prompts: any[] }[] = [];
+	const engine = new ClaudeEngine({
+		config: defaultConfig, executable: () => "/bin/claude", cwd: () => "/tmp", onSession: () => {},
+		query: (({ prompt, options }: any) => {
+			const record = { options, prompts: [] as any[] };
+			calls.push(record);
+			const callIndex = calls.length;
+			return Object.assign((async function* () {
+				const it = (prompt as AsyncIterable<any>)[Symbol.asyncIterator]();
+				record.prompts.push((await it.next()).value);
+				if (callIndex === 1) {
+					yield { type: "system", subtype: "init", session_id: "sess-crash", tools: ["mcp__bridge__read"] };
+					yield se({ type: "message_start", message: { id: "msg_1", usage: { input_tokens: 1, output_tokens: 0 } } });
+					yield se({ type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "toolu_1", name: "mcp__bridge__read", input: {} } });
+					yield se({ type: "content_block_stop", index: 0 });
+					yield se({ type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { output_tokens: 1 } });
+					yield se({ type: "message_stop" });
+					// CLI exits unexpectedly before Pi returns the tool result.
+					return;
+				}
+				yield { type: "system", subtype: "init", session_id: "sess-replay", tools: ["mcp__bridge__read"] };
+				yield se({ type: "message_start", message: { id: "msg_2", usage: { input_tokens: 1, output_tokens: 0 } } });
+				yield se({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } });
+				yield se({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "recovered" } });
+				yield se({ type: "content_block_stop", index: 0 });
+				yield se({ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 1 } });
+				yield se({ type: "message_stop" });
+				yield { type: "result", subtype: "success", is_error: false };
+			})(), { interrupt: async () => {}, close: () => {} });
+		}) as any,
+	});
+
+	const u1 = { role: "user", content: "read a.txt", timestamp: 1 };
+	const first = await collect(engine.stream(model, context([u1])));
+	assert.equal(first.final.stopReason, "toolUse");
+	await new Promise((r) => setTimeout(r, 10));
+	assert.equal(engine.session, undefined);
+
+	const tr = { role: "toolResult", toolCallId: "toolu_1", toolName: "read", content: [{ type: "text", text: "SECRET_DATA" }], isError: false, timestamp: 2 };
+	const second = await collect(engine.stream(model, context([u1, first.final, tr])));
+	assert.equal(second.final.stopReason, "error");
+	assert.match(second.final.errorMessage ?? "", /exited.*tool results/i);
+
+	// Subsequent user turn replays the transcript including the tool result.
+	const u2 = { role: "user", content: "continue", timestamp: 3 };
+	const third = await collect(engine.stream(model, context([u1, first.final, tr, second.final, u2])));
+	assert.equal(third.final.stopReason, "stop");
+	assert.equal(calls.length, 2);
+	assert.equal(calls[1].options.resume, undefined);
+	assert.match(calls[1].prompts[0].message.content[0].text, /SECRET_DATA/);
+});
+
+test("runOneShot fails on is_error even when assistant text exists, avoids reporting 'success', and closes query", async () => {
+	let closed = 0;
+	const makeEngine = (events: any[]) =>
+		new ClaudeEngine({
+			config: defaultConfig, executable: () => "/bin/claude", cwd: () => "/tmp", onSession: () => {},
+			query: (() => Object.assign((async function* () {
+				for (const ev of events) yield ev;
+			})(), { close: () => { closed++; } })) as any,
+		});
+
+	// is_error with assistant text and explicit result error string
+	const withTextAndReason = await collect(
+		makeEngine([
+			{ type: "assistant", parent_tool_use_id: null, message: { content: [{ type: "text", text: "API Error: overloaded" }] } },
+			{ type: "result", subtype: "success", is_error: true, result: "API overloaded" },
+		]).stream(model, context([{ role: "user", content: "summarize", timestamp: 1 }]), { cacheRetention: "none" }),
+	);
+	assert.equal(withTextAndReason.final.stopReason, "error");
+	assert.match(withTextAndReason.final.errorMessage ?? "", /API overloaded/);
+
+	// is_error with subtype "success" and no result text must not report "Claude Code: success"
+	const noReason = await collect(
+		makeEngine([
+			{ type: "assistant", parent_tool_use_id: null, message: { content: [{ type: "text", text: "partial" }] } },
+			{ type: "result", subtype: "success", is_error: true, result: "" },
+		]).stream(model, context([{ role: "user", content: "summarize", timestamp: 2 }]), { cacheRetention: "none" }),
+	);
+	assert.equal(noReason.final.stopReason, "error");
+	assert.doesNotMatch(noReason.final.errorMessage ?? "", /Claude Code: success$/);
+
+	// normal success also closes the query
+	const ok = await collect(
+		makeEngine([
+			{ type: "assistant", parent_tool_use_id: null, message: { content: [{ type: "text", text: "ok" }] } },
+			{ type: "result", subtype: "success", is_error: false },
+		]).stream(model, context([{ role: "user", content: "summarize", timestamp: 3 }]), { cacheRetention: "none" }),
+	);
+	assert.equal(ok.final.stopReason, "stop");
+	assert.equal(closed, 3);
+});
+
+test("abort during await active.ended does not spawn a new query", async () => {
+	let queryCount = 0;
+	let releaseFirst!: () => void;
+	const firstDone = new Promise<void>((r) => (releaseFirst = r));
+	const engine = new ClaudeEngine({
+		config: defaultConfig, executable: () => "/bin/claude", cwd: () => "/tmp", onSession: () => {},
+		query: (() => {
+			queryCount++;
+			return Object.assign((async function* () {
+				yield { type: "system", subtype: "init", session_id: "s1", tools: ["mcp__bridge__read"] };
+				await firstDone;
+			})(), { interrupt: async () => {}, close: () => {} });
+		}) as any,
+	});
+
+	const firstP = collect(engine.stream(model, context([{ role: "user", content: "first", timestamp: 1 }])));
+	await new Promise((r) => setTimeout(r, 10));
+
+	const ac = new AbortController();
+	const secondP = collect(engine.stream(model, context([{ role: "user", content: "second", timestamp: 2 }]), { signal: ac.signal }));
+	// Abort while second turn is awaiting first query's exit.
+	ac.abort();
+	releaseFirst();
+
+	const [first, second] = await Promise.all([firstP, secondP]);
+	assert.equal(first.final.stopReason, "aborted");
+	assert.equal(second.final.stopReason, "aborted");
+	assert.equal(queryCount, 1);
+});
+
+test("overlapping stream() calls while stopping a query supersede without leaking a query", async () => {
+	let queryCount = 0;
+	let releaseFirst!: () => void;
+	const firstDone = new Promise<void>((r) => (releaseFirst = r));
+	const engine = new ClaudeEngine({
+		config: defaultConfig, executable: () => "/bin/claude", cwd: () => "/tmp", onSession: () => {},
+		query: (({ prompt }: any) => {
+			const idx = ++queryCount;
+			return Object.assign((async function* () {
+				const it = (prompt as AsyncIterable<any>)[Symbol.asyncIterator]();
+				const firstPrompt = (await it.next()).value;
+				yield { type: "system", subtype: "init", session_id: `s${idx}`, tools: ["mcp__bridge__read"] };
+				if (idx === 1) {
+					await firstDone;
+					return;
+				}
+				const text = firstPrompt.message.content.at(-1).text;
+				yield se({ type: "message_start", message: { id: `m${idx}`, usage: { input_tokens: 1, output_tokens: 0 } } });
+				yield se({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } });
+				yield se({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: `reply:${text}` } });
+				yield se({ type: "content_block_stop", index: 0 });
+				yield se({ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 1 } });
+				yield se({ type: "message_stop" });
+				yield { type: "result", subtype: "success", is_error: false };
+			})(), { interrupt: async () => {}, close: () => {} });
+		}) as any,
+	});
+
+	const firstP = collect(engine.stream(model, context([{ role: "user", content: "u1", timestamp: 1 }])));
+	await new Promise((r) => setTimeout(r, 10));
+
+	const secondP = collect(engine.stream(model, context([{ role: "user", content: "u2", timestamp: 2 }])));
+	const thirdP = collect(engine.stream(model, context([{ role: "user", content: "u3", timestamp: 3 }])));
+	releaseFirst();
+
+	const [first, second, third] = await Promise.all([firstP, secondP, thirdP]);
+	assert.equal(first.final.stopReason, "aborted");
+	assert.equal(second.final.stopReason, "aborted");
+	assert.equal(third.final.stopReason, "stop");
+	assert.equal((third.final.content[0] as any).text, "reply:u3");
+	assert.equal(queryCount, 2);
+});
+
+test("interrupt force-closes a hung or failing CLI and consume finally closes the query", async () => {
+	let hungClosed = 0;
+	const hungEngine = new ClaudeEngine({
+		config: defaultConfig, executable: () => "/bin/claude", cwd: () => "/tmp", onSession: () => {},
+		interruptTimeoutMs: 25,
+		query: (() => {
+			let finish!: () => void;
+			const wait = new Promise<void>((r) => (finish = r));
+			return Object.assign((async function* () {
+				yield { type: "system", subtype: "init", session_id: "s-hung", tools: ["mcp__bridge__read"] };
+				await wait;
+			})(), {
+				// interrupt() never resolves
+				interrupt: () => new Promise<void>(() => {}),
+				close: () => {
+					hungClosed++;
+					finish();
+				},
+			});
+		}) as any,
+	});
+	const hungTurn = collect(hungEngine.stream(model, context([{ role: "user", content: "hi", timestamp: 1 }])));
+	await new Promise((r) => setTimeout(r, 10));
+	await hungEngine.cancel("test timeout");
+	assert.equal((await hungTurn).final.stopReason, "aborted");
+	assert.equal(hungClosed, 1);
+
+	// q.interrupt() rejecting immediately triggers q.close()
+	let errClosed = 0;
+	const errEngine = new ClaudeEngine({
+		config: defaultConfig, executable: () => "/bin/claude", cwd: () => "/tmp", onSession: () => {},
+		interruptTimeoutMs: 5_000,
+		query: (() => {
+			let finish!: () => void;
+			const wait = new Promise<void>((r) => (finish = r));
+			return Object.assign((async function* () {
+				yield { type: "system", subtype: "init", session_id: "s-err", tools: ["mcp__bridge__read"] };
+				await wait;
+			})(), {
+				interrupt: async () => { throw new Error("control channel closed"); },
+				close: () => {
+					errClosed++;
+					finish();
+				},
+			});
+		}) as any,
+	});
+	const errTurn = collect(errEngine.stream(model, context([{ role: "user", content: "hi", timestamp: 2 }])));
+	await new Promise((r) => setTimeout(r, 10));
+	await errEngine.cancel("test error");
+	assert.equal((await errTurn).final.stopReason, "aborted");
+	assert.equal(errClosed, 1);
+
+	// consume() finally calls close() on normal completion and violation
+	let normalClosed = 0;
+	const normalEngine = new ClaudeEngine({
+		config: defaultConfig, executable: () => "/bin/claude", cwd: () => "/tmp", onSession: () => {},
+		query: (() => Object.assign((async function* () {
+			yield { type: "system", subtype: "init", session_id: "s-ok", tools: ["Bash"] };
+		})(), { interrupt: async () => {}, close: () => { normalClosed++; } })) as any,
+	});
+	const violationTurn = await collect(normalEngine.stream(model, context([{ role: "user", content: "hi", timestamp: 3 }])));
+	assert.equal(violationTurn.final.stopReason, "error");
+	await new Promise((r) => setTimeout(r, 10));
+	assert.equal(normalClosed, 1);
+});

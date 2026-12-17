@@ -228,6 +228,57 @@ test("aborted signal skips queued parallel tasks cleanly", async () => {
 	assert.equal(res.details.runs[1].delegation.cause, "aborted before start");
 });
 
+test("parallel run omits child onProgress when caller passes none and coalesces unchanged-step ticks", async () => {
+	const receivedCallbacks: boolean[] = [];
+	const spyNoProgress: DelegateFn = async (_deps, params, _host, _signal, onProgress) => {
+		receivedCallbacks.push(onProgress !== undefined);
+		return okDelegation(params.label ?? "x", "ok");
+	};
+
+	await runSubagents({
+		params: {
+			tasks: [
+				{ agent: "reviewer", task: "A", effort: "low" },
+				{ agent: "verifier", task: "B", effort: "low" },
+			],
+		},
+		agents: AGENTS,
+		deps: stubDeps(),
+		host: stubHost(),
+		delegateFn: spyNoProgress,
+	});
+	assert.deepEqual(receivedCallbacks, [false, false]);
+
+	const updates: string[] = [];
+	const spyTicks: DelegateFn = async (_deps, params, _host, _signal, onProgress) => {
+		// Repeated identical-step ticks within <950ms should be coalesced; new steps emit immediately.
+		onProgress?.(`${params.label} working… 0s\n  read a.ts`);
+		onProgress?.(`${params.label} working… 0s\n  read a.ts`);
+		onProgress?.(`${params.label} working… 0s\n  read a.ts`);
+		onProgress?.(`${params.label} working… 0s\n  grep foo`);
+		return okDelegation(params.label ?? "x", "ok");
+	};
+
+	await runSubagents({
+		params: {
+			tasks: [
+				{ agent: "reviewer", task: "A", effort: "low" },
+				{ agent: "verifier", task: "B", effort: "low" },
+			],
+		},
+		agents: AGENTS,
+		deps: stubDeps(),
+		host: stubHost(),
+		concurrency: 1,
+		onProgress: (t) => updates.push(t),
+		delegateFn: spyTicks,
+	});
+	// Per task: running(1) + read a.ts(1, 2 repeats coalesced) + grep foo(1) + completed(1) = 4, plus initial(1) = 9.
+	assert.equal(updates.length, 9);
+	assert.ok(updates.some((u) => u.includes("read a.ts")));
+	assert.ok(updates.some((u) => u.includes("grep foo")));
+});
+
 test("end-to-end parallel run through delegate-neon bridge enforces per-agent tool allowlists and blocks recursion", async () => {
 	const neonPkgDir = fileURLToPath(new URL("../../delegate-neon", import.meta.url));
 	const fakeAgy = join(neonPkgDir, "tests", "fixtures", "fake-agy.mjs");

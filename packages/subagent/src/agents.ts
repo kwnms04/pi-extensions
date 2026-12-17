@@ -25,6 +25,9 @@ export interface AgentConfig {
 export interface AgentLoadError {
 	filePath: string;
 	error: string;
+	source?: AgentSource;
+	/** Intended agent name if known; undefined when unreadable (e.g. dir/file read error). */
+	agentName?: string;
 }
 
 export interface DiscoveryResult {
@@ -52,6 +55,58 @@ function unquote(raw: string): string {
 		return s.slice(1, -1);
 	}
 	return s;
+}
+
+function stripInlineComment(raw: string): string {
+	const s = raw.trim();
+	let quote: '"' | "'" | undefined;
+	for (let i = 0; i < s.length; i++) {
+		const ch = s[i];
+		if (quote === '"') {
+			if (ch === "\\" && i + 1 < s.length) {
+				i++;
+				continue;
+			}
+			if (ch === '"') quote = undefined;
+			continue;
+		}
+		if (quote === "'") {
+			if (ch === "'" && s[i + 1] === "'") {
+				i++;
+				continue;
+			}
+			if (ch === "'") quote = undefined;
+			continue;
+		}
+		if (ch === '"' || ch === "'") {
+			const prev = i === 0 ? "" : s[i - 1];
+			if (i === 0 || /[\s,[\]]/.test(prev)) quote = ch;
+			continue;
+		}
+		if (ch === "#" && (i === 0 || /\s/.test(s[i - 1]))) {
+			return s.slice(0, i).trim();
+		}
+	}
+	return s;
+}
+
+function extractFallbackAgentName(rawText: string, filePath: string): string {
+	const fallback = basename(filePath, extname(filePath)).trim();
+	const text = rawText.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n");
+	if (text.startsWith("---\n")) {
+		for (const line of text.slice(4).split("\n")) {
+			const trimmed = line.trim();
+			if (trimmed === "---") break;
+			if (!trimmed || trimmed.startsWith("#") || /^\s*-\s+/.test(line)) continue;
+			if (!/^[a-zA-Z0-9_-]+\s*:/.test(trimmed)) break;
+			const m = /^name\s*:\s*(.*)$/i.exec(trimmed);
+			if (m) {
+				const name = unquote(stripInlineComment(m[1])).trim();
+				if (name) return name;
+			}
+		}
+	}
+	return fallback;
 }
 
 function parseListValue(raw: string): string[] {
@@ -100,7 +155,7 @@ function parseFrontmatter(rawText: string): { ok: true; data: ParsedFrontmatter 
 		if (!trimmed || trimmed.startsWith("#")) continue;
 
 		if (activeListKey && /^\s*-\s+/.test(line)) {
-			const item = unquote(line.replace(/^\s*-\s+/, "")).trim();
+			const item = unquote(stripInlineComment(line.replace(/^\s*-\s+/, ""))).trim();
 			if (item) {
 				const arr = Array.isArray(fields[activeListKey]) ? (fields[activeListKey] as string[]) : [];
 				arr.push(item);
@@ -113,13 +168,14 @@ function parseFrontmatter(rawText: string): { ok: true; data: ParsedFrontmatter 
 		const colon = line.indexOf(":");
 		if (colon <= 0) continue;
 		const key = line.slice(0, colon).trim().toLowerCase();
-		const value = line.slice(colon + 1).trim();
+		const value = stripInlineComment(line.slice(colon + 1));
 		if (!key) continue;
 
 		if (value === "") {
-			// May be followed by indented `- item` list lines (e.g. `tools:\n  - read`)
+			// May be followed by indented `- item` list lines (e.g. `tools:\n  - read`).
+			// Leave unset if no list items follow so blank `tools:` falls back to `mode`.
+			delete fields[key];
 			activeListKey = key;
-			fields[key] = [];
 		} else if (key === "tools" && value.startsWith("[") && value.endsWith("]")) {
 			fields[key] = parseListValue(value);
 		} else {
@@ -138,14 +194,17 @@ export function parseAgentMarkdown(
 	rawText: string,
 	filePath: string,
 	source: AgentSource,
-): { ok: true; agent: AgentConfig } | { ok: false; error: string } {
+): { ok: true; agent: AgentConfig } | { ok: false; error: string; agentName?: string } {
 	const parsed = parseFrontmatter(rawText);
-	if (!parsed.ok) return parsed;
+	if (!parsed.ok) {
+		const agentName = extractFallbackAgentName(rawText, filePath);
+		return { ok: false, error: parsed.error, ...(agentName ? { agentName } : {}) };
+	}
 	const { fields, body } = parsed.data;
 
 	const fallbackName = basename(filePath, extname(filePath)).trim();
 	const rawName = typeof fields.name === "string" ? fields.name.trim() : fallbackName;
-	if (!rawName) return { ok: false, error: "Agent name cannot be empty" };
+	if (!rawName) return { ok: false, error: "Agent name cannot be empty", ...(fallbackName ? { agentName: fallbackName } : {}) };
 
 	const description = typeof fields.description === "string" ? fields.description.trim() : "";
 
@@ -157,13 +216,13 @@ export function parseAgentMarkdown(
 
 	const rawMode = typeof fields.mode === "string" ? fields.mode.trim().toLowerCase() : undefined;
 	if (rawMode && rawMode !== "read" && rawMode !== "write") {
-		return { ok: false, error: `Invalid mode "${rawMode}" (expected "read" or "write")` };
+		return { ok: false, error: `Invalid mode "${rawMode}" (expected "read" or "write")`, agentName: rawName };
 	}
 	const mode: "read" | "write" = rawMode === "write" ? "write" : "read";
 
 	const rawEffort = typeof fields.effort === "string" ? fields.effort.trim().toLowerCase() : undefined;
 	if (rawEffort && !isEffort(rawEffort)) {
-		return { ok: false, error: `Invalid effort "${rawEffort}" (expected one of ${EFFORTS.join(", ")})` };
+		return { ok: false, error: `Invalid effort "${rawEffort}" (expected one of ${EFFORTS.join(", ")})`, agentName: rawName };
 	}
 
 	const model = typeof fields.model === "string" && fields.model.trim() ? fields.model.trim() : undefined;
@@ -192,7 +251,7 @@ function loadAgentsFromDir(dir: string, source: AgentSource, out: Map<string, Ag
 			.filter((name) => name.endsWith(".md"))
 			.sort();
 	} catch (err) {
-		errors.push({ filePath: dir, error: err instanceof Error ? err.message : String(err) });
+		errors.push({ filePath: dir, error: err instanceof Error ? err.message : String(err), source });
 		return;
 	}
 
@@ -202,12 +261,18 @@ function loadAgentsFromDir(dir: string, source: AgentSource, out: Map<string, Ag
 		try {
 			raw = readFileSync(filePath, "utf8");
 		} catch (err) {
-			errors.push({ filePath, error: err instanceof Error ? err.message : String(err) });
+			const fallbackName = basename(filePath, extname(filePath)).trim();
+			if (fallbackName) out.delete(fallbackName);
+			errors.push({ filePath, error: err instanceof Error ? err.message : String(err), source });
 			continue;
 		}
 		const res = parseAgentMarkdown(raw, filePath, source);
-		if (res.ok) out.set(res.agent.name, res.agent);
-		else errors.push({ filePath, error: res.error });
+		if (res.ok) {
+			out.set(res.agent.name, res.agent);
+		} else {
+			if (res.agentName) out.delete(res.agentName);
+			errors.push({ filePath, error: res.error, source, ...(res.agentName ? { agentName: res.agentName } : {}) });
+		}
 	}
 }
 
