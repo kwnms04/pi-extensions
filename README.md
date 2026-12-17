@@ -9,6 +9,7 @@
 | 패키지 | 경로 | 설정 / 명령 | 설명 |
 |---|---|---|---|
 | `claude-bridge` | [packages/claude-bridge](packages/claude-bridge/README.md) | `claude-bridge.json` / `/bridge` | 로그인된 `claude` CLI 기반 Pi 프로바이더(`bridge`) |
+| `cli-search` | [packages/cli-search](packages/cli-search/README.md) | `cli-search.json` | 로그인된 `claude`·`agy` CLI print 모드 격리 실행 기반 웹 검색 도구(`claude_search`, `agy_search`) |
 | `delegate-neon` | [packages/delegate-neon](packages/delegate-neon/README.md) | `neon.json` / `/neon` | `agy`의 Gemini 4 Neon 위임 엔진(격리 실행 + Pi 도구 브리지)과 `agy` 연동 설치 명령. 도구는 등록하지 않음 |
 | `subagent` | [packages/subagent](packages/subagent/README.md) | `.pi/agents/*.md` / `/subagents` | `delegate-neon` 엔진 기반 서브에이전트 단일·병렬 실행 도구(`subagent`, 내장 `neon` 에이전트 포함) |
 
@@ -39,6 +40,7 @@ pi install /path/to/pi-extension
 
 # 또는 필요한 패키지만 개별 설치
 pi install /path/to/pi-extension/packages/claude-bridge
+pi install /path/to/pi-extension/packages/cli-search
 pi install /path/to/pi-extension/packages/delegate-neon
 pi install /path/to/pi-extension/packages/subagent
 ```
@@ -48,6 +50,7 @@ pi install /path/to/pi-extension/packages/subagent
 ```bash
 npm test                               # 전체 타입 검사 + 단위 테스트
 npm test -w claude-bridge              # 특정 패키지 테스트
+npm test -w cli-search
 npm test -w delegate-neon
 npm test -w subagent
 npm run check:neon                     # delegate-neon 실제 agy CLI 격리 점검
