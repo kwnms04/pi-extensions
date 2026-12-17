@@ -1,14 +1,13 @@
-// cli-search: Pi extension registering `claude_search` and `agy_search`
-// backed by isolated non-interactive print-mode invocations of the local CLIs.
+// cli-search: Pi extension registering `claude_search`
+// backed by isolated non-interactive print-mode invocations of the local `claude` CLI.
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { resolveExecutable } from "./cli.ts";
 import { type CliSearchConfig, loadConfig } from "./config.ts";
 import { debug, setDebug } from "./debug.ts";
-import { type RunSearchDeps, runCliSearch, type SearchProvider } from "./search.ts";
+import { type RunSearchDeps, runCliSearch } from "./search.ts";
 
 export const CLAUDE_SEARCH_TOOL = "claude_search";
-export const AGY_SEARCH_TOOL = "agy_search";
 
 const SEARCH_PARAMS = Type.Object({
 	query: Type.String({ description: "Web search query or question to answer using current web results." }),
@@ -23,7 +22,6 @@ const SEARCH_PARAMS = Type.Object({
 export default async function (pi: ExtensionAPI) {
 	let config: CliSearchConfig = loadConfig().config;
 	let claudeExe: string | undefined;
-	let agyExe: string | undefined;
 	const deactivatedByConfig = new Set<string>();
 
 	const refresh = (ctx?: ExtensionContext) => {
@@ -34,37 +32,28 @@ export default async function (pi: ExtensionAPI) {
 		config = loaded.config;
 		setDebug(config.debug);
 		claudeExe = config.enabled ? resolveExecutable(config.claudeExecutable, ["claude"]) : undefined;
-		agyExe = config.enabled ? resolveExecutable(config.agyExecutable, ["agy", "antigravity"]) : undefined;
-		debug("config", { config, sources: loaded.sources, claudeExe, agyExe });
+		debug("config", { config, sources: loaded.sources, claudeExe });
 	};
 
 	const syncToolActive = () => {
-		const availability: [string, boolean][] = [
-			[CLAUDE_SEARCH_TOOL, config.enabled && !!claudeExe],
-			[AGY_SEARCH_TOOL, config.enabled && !!agyExe],
-		];
+		const available = config.enabled && !!claudeExe;
 		let active = pi.getActiveTools();
-		let changed = false;
-		for (const [name, available] of availability) {
-			const has = active.includes(name);
-			if (!available && has) {
-				deactivatedByConfig.add(name);
-				active = active.filter((t) => t !== name);
-				changed = true;
-			} else if (available && !has && deactivatedByConfig.has(name)) {
-				deactivatedByConfig.delete(name);
-				active = [...active, name];
-				changed = true;
-			}
+		const has = active.includes(CLAUDE_SEARCH_TOOL);
+		if (!available && has) {
+			deactivatedByConfig.add(CLAUDE_SEARCH_TOOL);
+			active = active.filter((t) => t !== CLAUDE_SEARCH_TOOL);
+			pi.setActiveTools(active);
+		} else if (available && !has && deactivatedByConfig.has(CLAUDE_SEARCH_TOOL)) {
+			deactivatedByConfig.delete(CLAUDE_SEARCH_TOOL);
+			pi.setActiveTools([...active, CLAUDE_SEARCH_TOOL]);
 		}
-		if (changed) pi.setActiveTools(active);
 	};
 
 	refresh();
 
 	const deps: RunSearchDeps = {
 		config: () => config,
-		executable: (provider: SearchProvider) => (provider === "claude" ? claudeExe : agyExe),
+		executable: () => claudeExe,
 	};
 
 	pi.registerTool({
@@ -76,21 +65,7 @@ export default async function (pi: ExtensionAPI) {
 		parameters: SEARCH_PARAMS,
 		executionMode: "parallel",
 		async execute(_id, params, signal) {
-			const res = await runCliSearch(deps, "claude", params, signal);
-			return { content: [{ type: "text", text: res.text }], details: res.details, isError: res.isError };
-		},
-	});
-
-	pi.registerTool({
-		name: AGY_SEARCH_TOOL,
-		label: "Antigravity Web Search",
-		description:
-			"Run a non-interactive web search via the locally logged-in `agy` (Antigravity/Gemini) CLI (search_web allowed, file/command/browser/MCP tools denied, isolated empty cwd) and return a concise answer with source URLs.",
-		promptSnippet: "Web search via logged-in agy CLI (concise answer + source URLs)",
-		parameters: SEARCH_PARAMS,
-		executionMode: "parallel",
-		async execute(_id, params, signal) {
-			const res = await runCliSearch(deps, "agy", params, signal);
+			const res = await runCliSearch(deps, params, signal);
 			return { content: [{ type: "text", text: res.text }], details: res.details, isError: res.isError };
 		},
 	});

@@ -1,13 +1,12 @@
-// Non-interactive web search via isolated `claude -p` and `agy --print=...` invocations.
+// Non-interactive web search via isolated `claude -p` invocations.
 import { type ChildProcess, spawn } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { agyConfigDir, listAgyMcpServers } from "./cli.ts";
 import type { CliSearchConfig } from "./config.ts";
 import { debug } from "./debug.ts";
 
-export type SearchProvider = "claude" | "agy";
+export type SearchProvider = "claude";
 
 export const MAX_OUTPUT_CHARS = 12_000;
 export const MAX_SOURCES = 20;
@@ -50,9 +49,7 @@ export interface SearchRunResult {
 
 export interface RunSearchDeps {
 	config(): CliSearchConfig;
-	executable(provider: SearchProvider): string | undefined;
-	/** Optional override for agy's config directory (read-only MCP server name lookup). */
-	agyConfigDir?: string;
+	executable(): string | undefined;
 	/** Test seam: base environment passed to env builders. */
 	env?: NodeJS.ProcessEnv;
 	/** Test seam: override neutral cwd instead of creating a temp dir. */
@@ -109,52 +106,6 @@ export function buildClaudeEnv(neutralCwd: string, baseEnv: NodeJS.ProcessEnv = 
 	return env;
 }
 
-/**
- * Per-run agy permission rules passed via `--settings` (never touches user settings files):
- * - Allow `search_web(*)`.
- * - Explicitly deny local file access, shell commands, arbitrary URL fetches, browser,
- *   and every configured MCP server (`deny` beats `allow`).
- */
-export function agyPermissions(mcpServers: readonly string[] = []): { permissions: { allow: string[]; deny: string[] } } {
-	const uniqueServers = [...new Set(mcpServers.map((s) => s.trim()).filter(Boolean))];
-	return {
-		permissions: {
-			allow: ["search_web(*)"],
-			deny: [
-				"read(*)",
-				"write_file(*)",
-				"command(*)",
-				"read_url(*)",
-				"browser(*)",
-				"mcp(*)",
-				...uniqueServers.map((name) => `mcp(${name}/*)`),
-			],
-		},
-	};
-}
-
-export function buildAgyArgs(opts: { query: string; model?: string; mcpServers?: readonly string[] }): string[] {
-	return [
-		`--print=${buildSearchPrompt(opts.query)}`,
-		"--output-format",
-		"json",
-		"--disable-slash-commands",
-		...(opts.model ? ["--model", opts.model] : []),
-		"--settings",
-		JSON.stringify(agyPermissions(opts.mcpServers)),
-	];
-}
-
-export function buildAgyEnv(neutralCwd: string, baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
-	const env: NodeJS.ProcessEnv = { ...baseEnv };
-	for (const key of Object.keys(env)) {
-		if (key.startsWith("PI_NEON_")) delete env[key];
-	}
-	env.PWD = neutralCwd;
-	env.AGY_CLI_DISABLE_AUTO_UPDATE = "true";
-	return env;
-}
-
 export type CliOutputEnvelope =
 	| { kind: "ok"; text: string }
 	| { kind: "error"; error: string }
@@ -192,28 +143,6 @@ export function parseClaudeOutput(stdout: string): CliOutputEnvelope {
 		return { kind: "error", error: errMsg };
 	}
 	if (typeof obj.result === "string") return { kind: "ok", text: obj.result };
-	return { kind: "raw", text: stdout.trim() };
-}
-
-export function parseAgyOutput(stdout: string): CliOutputEnvelope {
-	const obj = parseJsonObject(stdout);
-	if (!obj) {
-		const trimmed = stdout.trim();
-		if (/^Error:\s+/i.test(trimmed)) return { kind: "error", error: trimmed };
-		return { kind: "raw", text: trimmed };
-	}
-	const hasError =
-		(typeof obj.status === "string" && obj.status !== "SUCCESS") ||
-		(typeof obj.error === "string" && obj.error.trim().length > 0);
-	if (hasError) {
-		const errMsg =
-			(typeof obj.error === "string" && obj.error.trim()) ||
-			(typeof obj.message === "string" && obj.message.trim()) ||
-			(typeof obj.response === "string" && obj.response.trim()) ||
-			(typeof obj.status === "string" ? `agy status: ${obj.status}` : "agy CLI returned an error");
-		return { kind: "error", error: errMsg };
-	}
-	if (typeof obj.response === "string") return { kind: "ok", text: obj.response };
 	return { kind: "raw", text: stdout.trim() };
 }
 
@@ -356,10 +285,8 @@ export function formatSearchOutput(parsed: ParsedSearchResult, rawFallback: stri
 	return body ? `${body}${sourcesBlock}` : truncateText(sourcesBlock.trimStart(), maxChars);
 }
 
-const AUTH_PATTERNS: Record<SearchProvider, RegExp> = {
-	claude: /not logged in|please log in|claude\s+(?:auth\s+)?login|authentication|unauthorized|invalid api key|login required|sign in|oauth.*expired/i,
-	agy: /not signed in|sign in|not logged in|agy\s+login|authentication|unauthorized|login required/i,
-};
+const CLAUDE_AUTH_PATTERN =
+	/not logged in|please log in|claude\s+(?:auth\s+)?login|authentication|unauthorized|invalid api key|login required|sign in|oauth.*expired/i;
 
 function sanitizeErrorLine(text: string, max = 400): string {
 	const lines = text
@@ -370,14 +297,12 @@ function sanitizeErrorLine(text: string, max = 400): string {
 	return joined.length > max ? `${joined.slice(0, max - 1)}…` : joined;
 }
 
-export function classifyError(provider: SearchProvider, detail: string): string {
-	if (AUTH_PATTERNS[provider].test(detail)) {
-		return provider === "claude"
-			? "claude CLI is not logged in. Run `claude auth login` in a terminal."
-			: "agy CLI is not logged in. Run `agy login` in a terminal.";
+export function classifyError(detail: string): string {
+	if (CLAUDE_AUTH_PATTERN.test(detail)) {
+		return "claude CLI is not logged in. Run `claude auth login` in a terminal.";
 	}
 	const clean = sanitizeErrorLine(detail);
-	return clean || `${provider} CLI failed without output`;
+	return clean || "claude CLI failed without output";
 }
 
 function appendBounded(buf: { text: string; bytes: number }, chunk: Buffer, limit: number): void {
@@ -389,18 +314,16 @@ function appendBounded(buf: { text: string; bytes: number }, chunk: Buffer, limi
 }
 
 function errorResult(
-	provider: SearchProvider,
 	status: "error" | "timeout" | "aborted",
 	message: string,
 	startedAt: number,
 	model?: string,
 ): SearchRunResult {
-	const toolName = `${provider}_search`;
 	return {
-		text: `${toolName}: ${message}`,
+		text: `claude_search: ${message}`,
 		isError: true,
 		details: {
-			provider,
+			provider: "claude",
 			status,
 			model,
 			elapsedMs: Date.now() - startedAt,
@@ -412,26 +335,24 @@ function errorResult(
 
 export async function runCliSearch(
 	deps: RunSearchDeps,
-	provider: SearchProvider,
 	params: { query: string; timeoutSec?: number },
 	signal?: AbortSignal,
 ): Promise<SearchRunResult> {
 	const startedAt = Date.now();
 	const query = params.query.trim();
 	const config = deps.config();
-	const model = provider === "claude" ? config.claudeModel : config.agyModel;
+	const model = config.claudeModel;
 
-	if (!query) return errorResult(provider, "error", "query must not be empty", startedAt, model);
-	if (signal?.aborted) return errorResult(provider, "aborted", "aborted before start", startedAt, model);
-	if (!config.enabled) return errorResult(provider, "error", "disabled in cli-search.json (enabled: false)", startedAt, model);
+	if (!query) return errorResult("error", "query must not be empty", startedAt, model);
+	if (signal?.aborted) return errorResult("aborted", "aborted before start", startedAt, model);
+	if (!config.enabled) return errorResult("error", "disabled in cli-search.json (enabled: false)", startedAt, model);
 
-	const exe = deps.executable(provider);
+	const exe = deps.executable();
 	if (!exe) {
-		const configured = provider === "claude" ? config.claudeExecutable : config.agyExecutable;
+		const configured = config.claudeExecutable;
 		return errorResult(
-			provider,
 			"error",
-			`${provider} executable not found${configured ? ` (${configured})` : " on PATH"}`,
+			`claude executable not found${configured ? ` (${configured})` : " on PATH"}`,
 			startedAt,
 			model,
 		);
@@ -450,18 +371,10 @@ export async function runCliSearch(
 		ownsCwd = true;
 	}
 
-	let args: string[];
-	let env: NodeJS.ProcessEnv;
-	if (provider === "claude") {
-		args = buildClaudeArgs({ query, model });
-		env = buildClaudeEnv(neutralCwd, baseEnv);
-	} else {
-		const mcpServers = listAgyMcpServers(deps.agyConfigDir ?? agyConfigDir(baseEnv));
-		args = buildAgyArgs({ query, model, mcpServers });
-		env = buildAgyEnv(neutralCwd, baseEnv);
-	}
+	const args = buildClaudeArgs({ query, model });
+	const env = buildClaudeEnv(neutralCwd, baseEnv);
 
-	debug("spawn", { provider, exe, model, timeoutSec, neutralCwd });
+	debug("spawn", { provider: "claude", exe, model, timeoutSec, neutralCwd });
 
 	const spawnFn = deps.spawn ?? spawn;
 	let proc: ChildProcess;
@@ -474,9 +387,8 @@ export async function runCliSearch(
 	} catch (err) {
 		if (ownsCwd) rmSync(neutralCwd, { recursive: true, force: true });
 		return errorResult(
-			provider,
 			"error",
-			`failed to start ${provider}: ${err instanceof Error ? err.message : String(err)}`,
+			`failed to start claude: ${err instanceof Error ? err.message : String(err)}`,
 			startedAt,
 			model,
 		);
@@ -544,40 +456,40 @@ export async function runCliSearch(
 	}
 
 	if (stopKind === "aborted") {
-		return errorResult(provider, "aborted", "aborted", startedAt, model);
+		return errorResult("aborted", "aborted", startedAt, model);
 	}
 	if (stopKind === "timeout") {
-		return errorResult(provider, "timeout", `timed out after ${timeoutSec}s`, startedAt, model);
+		return errorResult("timeout", `timed out after ${timeoutSec}s`, startedAt, model);
 	}
 	if (spawnError) {
 		const msg =
 			spawnError.code === "ENOENT"
-				? `${provider} executable not found (${exe})`
-				: `failed to run ${provider}: ${spawnError.message}`;
-		return errorResult(provider, "error", msg, startedAt, model);
+				? `claude executable not found (${exe})`
+				: `failed to run claude: ${spawnError.message}`;
+		return errorResult("error", msg, startedAt, model);
 	}
 
-	const envelope = provider === "claude" ? parseClaudeOutput(stdoutBuf.text) : parseAgyOutput(stdoutBuf.text);
-	debug("exit", { provider, exitCode, exitSignal, envelopeKind: envelope.kind, elapsedMs: Date.now() - startedAt });
+	const envelope = parseClaudeOutput(stdoutBuf.text);
+	debug("exit", { provider: "claude", exitCode, exitSignal, envelopeKind: envelope.kind, elapsedMs: Date.now() - startedAt });
 
 	if (envelope.kind === "error") {
 		const combined = [envelope.error, stderrBuf.text].filter(Boolean).join("\n");
-		return errorResult(provider, "error", classifyError(provider, combined), startedAt, model);
+		return errorResult("error", classifyError(combined), startedAt, model);
 	}
 
 	if (exitCode !== 0) {
 		const combined = [stderrBuf.text, envelope.text].filter(Boolean).join("\n");
-		const cause = classifyError(provider, combined || `${provider} exited with code ${exitCode ?? exitSignal ?? "unknown"}`);
-		return errorResult(provider, "error", cause, startedAt, model);
+		const cause = classifyError(combined || `claude exited with code ${exitCode ?? exitSignal ?? "unknown"}`);
+		return errorResult("error", cause, startedAt, model);
 	}
 
 	const rawText = envelope.text;
 	if (!rawText.trim()) {
 		const fallbackErr = stderrBuf.text.trim();
 		if (fallbackErr) {
-			return errorResult(provider, "error", classifyError(provider, fallbackErr), startedAt, model);
+			return errorResult("error", classifyError(fallbackErr), startedAt, model);
 		}
-		return errorResult(provider, "error", `${provider} returned an empty response`, startedAt, model);
+		return errorResult("error", "claude returned an empty response", startedAt, model);
 	}
 
 	const parsed = parseSearchText(rawText);
@@ -586,7 +498,7 @@ export async function runCliSearch(
 		text: formatted,
 		isError: false,
 		details: {
-			provider,
+			provider: "claude",
 			status: "ok",
 			model,
 			elapsedMs: Date.now() - startedAt,

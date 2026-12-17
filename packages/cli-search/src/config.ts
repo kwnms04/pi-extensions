@@ -5,19 +5,14 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 
 export const DEFAULT_CLAUDE_MODEL = "haiku";
-export const DEFAULT_AGY_MODEL = "gemini-4-hydrogen-low";
 export const DEFAULT_TIMEOUT_SEC = 60;
 
 export interface CliSearchConfig {
 	enabled: boolean;
 	/** Explicit claude CLI path; empty means look it up on PATH. */
 	claudeExecutable?: string;
-	/** Explicit agy CLI path; empty means look it up on PATH. */
-	agyExecutable?: string;
 	/** Model passed to `claude --model`; empty/null uses claude's default. */
 	claudeModel?: string;
-	/** Model passed to `agy --model`; empty/null uses agy's default. */
-	agyModel?: string;
 	/** Default per-search wall-clock timeout in seconds. */
 	timeoutSec: number;
 	debug: boolean;
@@ -36,7 +31,6 @@ export function defaultConfig(): CliSearchConfig {
 	return {
 		enabled: true,
 		claudeModel: DEFAULT_CLAUDE_MODEL,
-		agyModel: DEFAULT_AGY_MODEL,
 		timeoutSec: DEFAULT_TIMEOUT_SEC,
 		debug: false,
 	};
@@ -62,11 +56,8 @@ export function mergeConfig(base: CliSearchConfig, raw: unknown): CliSearchConfi
 	const out: CliSearchConfig = structuredClone(base);
 	if (typeof r.enabled === "boolean") out.enabled = r.enabled;
 	if (typeof r.claudeExecutable === "string") out.claudeExecutable = r.claudeExecutable.trim() || undefined;
-	if (typeof r.agyExecutable === "string") out.agyExecutable = r.agyExecutable.trim() || undefined;
 	if (r.claudeModel === null) delete out.claudeModel;
 	else if (typeof r.claudeModel === "string") out.claudeModel = r.claudeModel.trim() || undefined;
-	if (r.agyModel === null) delete out.agyModel;
-	else if (typeof r.agyModel === "string") out.agyModel = r.agyModel.trim() || undefined;
 	const timeoutSec = positiveFinite(r.timeoutSec);
 	if (timeoutSec !== undefined) out.timeoutSec = timeoutSec;
 	if (typeof r.debug === "boolean") out.debug = r.debug;
@@ -78,9 +69,7 @@ export function applyEnv(base: CliSearchConfig, env: NodeJS.ProcessEnv): CliSear
 	const enabled = truthy(env.CLI_SEARCH_ENABLED);
 	if (enabled !== undefined) out.enabled = enabled;
 	if (env.CLI_SEARCH_CLAUDE_EXECUTABLE?.trim()) out.claudeExecutable = env.CLI_SEARCH_CLAUDE_EXECUTABLE.trim();
-	if (env.CLI_SEARCH_AGY_EXECUTABLE?.trim()) out.agyExecutable = env.CLI_SEARCH_AGY_EXECUTABLE.trim();
 	if (env.CLI_SEARCH_CLAUDE_MODEL !== undefined) out.claudeModel = env.CLI_SEARCH_CLAUDE_MODEL.trim() || undefined;
-	if (env.CLI_SEARCH_AGY_MODEL !== undefined) out.agyModel = env.CLI_SEARCH_AGY_MODEL.trim() || undefined;
 	if (env.CLI_SEARCH_TIMEOUT_SEC !== undefined) {
 		const n = Number(env.CLI_SEARCH_TIMEOUT_SEC.trim());
 		if (Number.isFinite(n) && n > 0) out.timeoutSec = n;

@@ -2,7 +2,7 @@
   "name": "cli-search",
   "version": "0.1.0",
   "private": true,
-  "description": "Pi web search tools (`claude_search`, `agy_search`) powered by isolated print-mode invocations of the logged-in `claude` and `agy` CLIs.",
+  "description": "Pi web search tool (`claude_search`) powered by isolated print-mode invocations of the logged-in `claude` CLI.",
   "type": "module",
   "license": "MIT",
   "pi": {
