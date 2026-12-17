@@ -105,7 +105,7 @@ test("validates params and unknown agents before spawning anything", async () =>
 	};
 
 	const both = await runSubagents({
-		params: { agent: "reviewer", task: "a", tasks: [{ agent: "reviewer", task: "b" }] },
+		params: { agent: "reviewer", task: "a", tasks: [{ agent: "reviewer", task: "b", effort: "low" }] },
 		agents: AGENTS,
 		deps: stubDeps(),
 		host: stubHost(),
@@ -114,7 +114,7 @@ test("validates params and unknown agents before spawning anything", async () =>
 	assert.equal(both.isError, true);
 
 	const unknown = await runSubagents({
-		params: { tasks: [{ agent: "reviewer", task: "a" }, { agent: "missing", task: "b" }] },
+		params: { tasks: [{ agent: "reviewer", task: "a", effort: "low" }, { agent: "missing", task: "b", effort: "low" }] },
 		agents: AGENTS,
 		deps: stubDeps(),
 		host: stubHost(),
@@ -134,7 +134,7 @@ test("single run passes per-agent allowlist, recursion excludes, effort, and lab
 	};
 
 	const res = await runSubagents({
-		params: { agent: "reviewer", task: "Inspect src/index.ts" },
+		params: { agent: "reviewer", task: "Inspect src/index.ts", effort: "medium" },
 		agents: AGENTS,
 		deps: stubDeps(),
 		host: stubHost(),
@@ -169,10 +169,10 @@ test("parallel run enforces concurrency limit, aggregates progress, and preserve
 	const res = await runSubagents({
 		params: {
 			tasks: [
-				{ agent: "reviewer", task: "Check A" },
-				{ agent: "verifier", task: "FAIL test" },
-				{ agent: "reviewer", task: "Check B" },
-				{ agent: "implementer", task: "Write C" },
+				{ agent: "reviewer", task: "Check A", effort: "low" },
+				{ agent: "verifier", task: "FAIL test", effort: "low" },
+				{ agent: "reviewer", task: "Check B", effort: "low" },
+				{ agent: "implementer", task: "Write C", effort: "low" },
 			],
 		},
 		agents: AGENTS,
@@ -211,8 +211,8 @@ test("aborted signal skips queued parallel tasks cleanly", async () => {
 	const res = await runSubagents({
 		params: {
 			tasks: [
-				{ agent: "reviewer", task: "One" },
-				{ agent: "reviewer", task: "Two" },
+				{ agent: "reviewer", task: "One", effort: "low" },
+				{ agent: "reviewer", task: "Two", effort: "low" },
 			],
 		},
 		agents: AGENTS,
@@ -272,8 +272,8 @@ test("end-to-end parallel run through delegate-neon bridge enforces per-agent to
 	const res = await runSubagents({
 		params: {
 			tasks: [
-				{ agent: "verifier", task: "Run tests" },
-				{ agent: "reviewer", task: "Review code" },
+				{ agent: "verifier", task: "Run tests", effort: "low" },
+				{ agent: "reviewer", task: "Review code", effort: "low" },
 			],
 		},
 		agents: AGENTS,
