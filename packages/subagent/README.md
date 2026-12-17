@@ -75,6 +75,8 @@ effort: medium
 
 모든 내장 에이전트는 `~/.pi/agent/agents/<이름>.md` 또는 `<cwd>/.pi/agents/<이름>.md` 파일로 덮어쓸 수 있습니다.
 
+> 서브에이전트는 부모 Pi에서 호출 가능한 도구만 쓸 수 있습니다. Pi 기본 활성 도구는 `read`, `bash`, `edit`, `write`뿐이므로 `scout`/`reviewer`가 `grep`, `find`, `ls`를 쓰려면 `~/.pi/agent/settings.json`에 `"defaultTools": ["+grep", "+find", "+ls"]`를 추가하고 Pi를 재시작하세요.
+
 | 이름 | 도구 / 모드 | 용도 |
 |---|---|---|
 | `neon` | `mode: write` (모든 Pi 도구) | 역할 프롬프트 없는 범용 구현·조사 작업자 (예전 `delegate_neon` 대체) |
