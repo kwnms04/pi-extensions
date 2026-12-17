@@ -5,12 +5,24 @@ import { Type } from "typebox";
 import { resolveExecutable } from "./cli.ts";
 import { type CliSearchConfig, loadConfig } from "./config.ts";
 import { debug, setDebug } from "./debug.ts";
-import { type RunSearchDeps, runCliSearch } from "./search.ts";
+import {
+	DEFAULT_NUM_RESULTS,
+	MAX_NUM_RESULTS,
+	type RunSearchDeps,
+	runCliSearch,
+} from "./search.ts";
 
 export const CLAUDE_SEARCH_TOOL = "claude_search";
 
 const SEARCH_PARAMS = Type.Object({
-	query: Type.String({ description: "Web search query or question to answer using current web results." }),
+	query: Type.String({ description: "Web search query to run." }),
+	numResults: Type.Optional(
+		Type.Number({
+			minimum: 1,
+			maximum: MAX_NUM_RESULTS,
+			description: `Maximum number of search results to return (default ${DEFAULT_NUM_RESULTS}, max ${MAX_NUM_RESULTS}).`,
+		}),
+	),
 	timeoutSec: Type.Optional(
 		Type.Number({
 			minimum: 1,
@@ -18,6 +30,12 @@ const SEARCH_PARAMS = Type.Object({
 		}),
 	),
 });
+
+const PROMPT_GUIDELINES = [
+	"`claude_search` returns raw search results (titles, snippets, source URLs, and optional published dates) without a synthesized answer; synthesize findings yourself and cite the returned URLs.",
+	`Use \`numResults\` (default ${DEFAULT_NUM_RESULTS}, max ${MAX_NUM_RESULTS}) to control result breadth, and call \`claude_search\` in parallel for independent search angles.`,
+	"Returned snippets are excerpts only — fetch a source URL when you need exact full-page details.",
+];
 
 export default async function (pi: ExtensionAPI) {
 	let config: CliSearchConfig = loadConfig().config;
@@ -60,8 +78,9 @@ export default async function (pi: ExtensionAPI) {
 		name: CLAUDE_SEARCH_TOOL,
 		label: "Claude Web Search",
 		description:
-			"Run a non-interactive web search via the locally logged-in `claude` CLI (WebSearch only, isolated empty cwd, no MCP/hooks/user settings) and return a concise answer with source URLs.",
-		promptSnippet: "Web search via logged-in claude CLI (concise answer + source URLs)",
+			"Run a non-interactive web search via the locally logged-in `claude` CLI (WebSearch only, isolated empty cwd, no MCP/hooks/user settings) and return raw search results (title, snippet, source URL, optional published date) plus a numbered Sources list.",
+		promptSnippet: "Web search via logged-in claude CLI (raw search results with snippets and source URLs)",
+		promptGuidelines: PROMPT_GUIDELINES,
 		parameters: SEARCH_PARAMS,
 		executionMode: "parallel",
 		async execute(_id, params, signal) {
