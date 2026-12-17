@@ -202,9 +202,9 @@ test("long reports are cut at about 20k characters and say so", () => {
 		denied: [],
 		usage: { input: 1, output: 1, cacheRead: 0 },
 		elapsedMs: 1000,
-		report: "x".repeat(50_000),
+		report: "x".repeat(60_000),
 	});
-	assert.ok(text.length <= 20_000);
+	assert.ok(text.length <= 50_000);
 	assert.match(text, /\[report truncated\]/);
 	assert.match(text, /thread: t/);
 });

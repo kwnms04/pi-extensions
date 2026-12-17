@@ -78,7 +78,7 @@ Pi 안에서 지휘 모델(예: Opus)이 계획·분할·검증을 맡고, 조�
 - `effort` 허용 값: `low` | `medium` | `high` | `xhigh` | `max`. 우선순위는 호출 인자 `effort` > 에이전트 frontmatter `effort` > `neon.json` `effort`(기본 `high`).
 - 역할 프롬프트 주입: `thread`가 없고 에이전트 본문(`systemPrompt`)이 있으면 `<role name="...">...</role>\n\n<task>...</task>`로 감싸 전달하고, `thread`를 이어갈 때는 작업 문장만 전달한다.
 - 출력(텍스트):
-  - 단일 실행: `formatResult()` — 에이전트 보고 + 브리지 관찰 요약(`status`, `thread`, `tokens`, `time`, `files modified`, `commands run`, 선택 `denied by permissions`), 최대 `MAX_RESULT_CHARS = 20_000`자.
+  - 단일 실행: `formatResult()` — 에이전트 보고 + 브리지 관찰 요약(`status`, `thread`, `tokens`, `time`, `files modified`, `commands run`, 선택 `denied by permissions`), 최대 `MAX_RESULT_CHARS = 50_000`자.
   - 병렬 실행: `formatParallelResults()` — 전체 요약 헤더(완료/실패/중단 수, 총 토큰, 전체 수정 파일) + 각 에이전트 섹션(총 예산 `MAX_PARALLEL_RESULT_CHARS = 24_000`자 분배).
 - 진행 표시(`onUpdate`): 단일 실행은 최근 Pi 도구 호출 단계(최대 5줄)와 경과 시간, 병렬 실행은 슬롯별 상태(`queued`/`running`/`completed`/`error`/`aborted`)·최근 단계·경과 시간을 1초 간격 및 도구 호출 시 갱신한다.
 - 지침(`promptGuidelines`): 기본 위임 원칙, 내장 `neon` vs 역할별 에이전트 선택, 완결된 지시문(프로젝트 규칙 포함), 병렬 실행 시 쓰기 충돌 회피, `thread` 이어가기 및 쓰기 후 직접 검증을 안내한다.

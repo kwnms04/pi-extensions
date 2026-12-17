@@ -11,7 +11,7 @@ import type { NeonConfig } from "./config.ts";
 import { debug } from "./debug.ts";
 import { type ActiveMcpBridge, startMcpBridge, type ToolHost } from "./mcp-bridge.ts";
 
-export const MAX_RESULT_CHARS = 20_000;
+export const MAX_RESULT_CHARS = 50_000;
 export const KILL_GRACE_MS = 5_000;
 const RECENT_STEPS = 5;
 
