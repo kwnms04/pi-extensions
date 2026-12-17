@@ -44,6 +44,8 @@ async function git(cwd: string, args: string[], fallback: string, signal?: Abort
 		if (e.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") {
 			return { text: "git_diff error: diff too large; pass `stat: true` or narrow with `path`.", isError: true };
 		}
+		// String codes are spawn/OS errors (missing git, bad cwd); numeric codes are git exit statuses.
+		if (typeof e.code === "string") return { text: `git_diff error: ${e.message}`, isError: true };
 		return { text: e.stderr?.trim() || fallback, isError: true };
 	}
 }
@@ -62,7 +64,8 @@ export async function runGitDiff(opts: GitDiffOptions): Promise<GitDiffResult> {
 	if (typeof verify !== "string") return verify;
 
 	const pathArgs = path ? ["--", path] : ["--"];
-	const diffArgs = ["diff", "--no-ext-diff", "--no-textconv", "--no-color", ...(opts.stat ? ["--stat"] : []), base, ...pathArgs];
+	const sha = verify.trim();
+	const diffArgs = ["diff", "--no-ext-diff", "--no-textconv", "--no-color", ...(opts.stat ? ["--stat"] : []), sha, ...pathArgs];
 	const [diff, untracked] = await Promise.all([
 		git(cwd, diffArgs, "git_diff error: git diff failed.", signal),
 		git(cwd, ["ls-files", "--others", "--exclude-standard", ...pathArgs], "git_diff error: git ls-files failed.", signal),
@@ -70,10 +73,10 @@ export async function runGitDiff(opts: GitDiffOptions): Promise<GitDiffResult> {
 	if (typeof diff !== "string") return diff;
 	if (typeof untracked !== "string") return untracked;
 
-	const parts = [diff.trimEnd()];
+	// Untracked list goes first so truncating a large diff never hides it.
 	const files = untracked.split("\n").filter(Boolean);
-	if (files.length) parts.push(`Untracked files (read them with \`read\`):\n${files.map((f) => `- ${f}`).join("\n")}`);
-	const output = parts.filter(Boolean).join("\n\n");
+	const untrackedText = files.length ? `Untracked files (read them with \`read\`):\n${files.map((f) => `- ${f}`).join("\n")}` : "";
+	const output = [untrackedText, diff.trimEnd()].filter(Boolean).join("\n\n");
 	if (!output) return { text: "No changes.", isError: false };
 	if (output.length <= maxChars) return { text: output, isError: false };
 	return {

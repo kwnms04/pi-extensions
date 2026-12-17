@@ -85,6 +85,13 @@ test("runGitDiff rejects option-like base refs and unknown base refs", async () 
 	}
 });
 
+test("runGitDiff reports spawn errors instead of a bad base", async () => {
+	const res = await runGitDiff({ cwd: join(tmpdir(), "subagent-missing-dir-does-not-exist") });
+	assert.equal(res.isError, true);
+	assert.doesNotMatch(res.text, /unknown or invalid base/);
+	assert.match(res.text, /ENOENT/);
+});
+
 test("runGitDiff errors with git stderr in a non-git directory", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "subagent-non-repo-"));
 	try {
@@ -119,8 +126,10 @@ test("runGitDiff truncates output exceeding the character limit and honors abort
 	const dir = makeRepo();
 	try {
 		writeFileSync(join(dir, "a.txt"), "x".repeat(MAX_GIT_DIFF_CHARS + 500) + "\n");
+		writeFileSync(join(dir, "zz-untracked.txt"), "new\n");
 		const truncated = await runGitDiff({ cwd: dir });
 		assert.equal(truncated.isError, false);
+		assert.match(truncated.text, /zz-untracked\.txt/, "untracked list must survive truncation");
 		assert.match(truncated.text, /truncated \d+ chars/);
 		assert.match(truncated.text, /stat: true/);
 		assert.match(truncated.text, /path/);
