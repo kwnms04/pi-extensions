@@ -42,6 +42,14 @@ test("project file applies only when trusted; invalid JSON is reported", () => {
 	assert.match(sources[0].error ?? "", /JSON/);
 });
 
+test("mergeConfig merges env map and ignores non-string values", () => {
+	const a = mergeConfig(defaultConfig(), { env: { HTTPS_PROXY: "http://proxy:8080", FOO: "bar", BAD: 123, ARR: ["x"] } });
+	assert.deepEqual(a.env, { HTTPS_PROXY: "http://proxy:8080", FOO: "bar" });
+	const b = mergeConfig(a, { env: { FOO: "", EXTRA: "1" } });
+	assert.deepEqual(b.env, { HTTPS_PROXY: "http://proxy:8080", FOO: "", EXTRA: "1" });
+	assert.deepEqual(mergeConfig(a, { env: ["not", "object"] }).env, a.env);
+});
+
 test("resolveEffort precedence: model > bridge/model > * > force > pi", () => {
 	const c = { ...defaultConfig(), forceEffort: "low" as const, modelEffortOverrides: { "*": "medium" as const, "bridge/claude-sonnet-4-5": "xhigh" as const, "claude-opus-5-5": "max" as const } };
 	assert.equal(resolveEffort(c, "claude-opus-5-5", "high"), "max");

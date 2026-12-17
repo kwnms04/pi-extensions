@@ -5,7 +5,7 @@ import { test } from "node:test";
 import type { AssistantMessage, AssistantMessageEvent, Model, TranscriptContext } from "@earendil-works/pi-ai";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { claudeEffort, ClaudeEngine } from "../src/engine.ts";
+import { claudeEffort, ClaudeEngine, probeClaudeModels } from "../src/engine.ts";
 import { defaultConfig } from "../src/config.ts";
 import type { EngineSession } from "../src/session-plan.ts";
 import { TurnWriter } from "../src/turn-writer.ts";
@@ -227,4 +227,70 @@ test("TurnWriter.closeToolCall records argumentsError on malformed or non-object
 	w.appendToolArgs(i2, "[1, 2]");
 	const b2 = w.closeToolCall(i2);
 	assert.match(b2.argumentsError ?? "", /not a JSON object/);
+});
+
+test("child env strips external Anthropic vars by default and applies config.env overrides", async () => {
+	const saved = {
+		ANTHROPIC_BASE_URL: process.env.ANTHROPIC_BASE_URL,
+		ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY,
+		ANTHROPIC_AUTH_TOKEN: process.env.ANTHROPIC_AUTH_TOKEN,
+		BRIDGE_TEST_KEEP: process.env.BRIDGE_TEST_KEEP,
+		BRIDGE_TEST_DROP: process.env.BRIDGE_TEST_DROP,
+	};
+	process.env.ANTHROPIC_BASE_URL = "https://leaked.example";
+	process.env.ANTHROPIC_API_KEY = "sk-leaked";
+	process.env.ANTHROPIC_AUTH_TOKEN = "tok-leaked";
+	process.env.BRIDGE_TEST_KEEP = "keep";
+	process.env.BRIDGE_TEST_DROP = "drop";
+	try {
+		const captured: Record<string, string | undefined>[] = [];
+		const captureQuery = (({ options }: any) => {
+			captured.push(options.env);
+			return Object.assign((async function* () {
+				yield { type: "result", subtype: "success", is_error: false };
+			})(), {
+				interrupt: async () => {},
+				supportedModels: async () => [],
+				close: () => {},
+			});
+		}) as any;
+
+		// Default config strips all three Anthropic vars in main query, one-shot, and model probe.
+		const defaultEngine = new ClaudeEngine({ config: defaultConfig, executable: () => "/bin/claude", cwd: () => "/tmp", onSession: () => {}, query: captureQuery });
+		await collect(defaultEngine.stream(model, context([{ role: "user", content: "hi", timestamp: 1 }])));
+		await collect(defaultEngine.stream(model, context([{ role: "user", content: "hi", timestamp: 2 }]), { cacheRetention: "none" }));
+		await probeClaudeModels({ executable: "/bin/claude", cwd: "/tmp", query: captureQuery });
+
+		assert.equal(captured.length, 3);
+		for (const env of captured) {
+			assert.equal("ANTHROPIC_BASE_URL" in env, false);
+			assert.equal("ANTHROPIC_API_KEY" in env, false);
+			assert.equal("ANTHROPIC_AUTH_TOKEN" in env, false);
+			assert.equal(env.BRIDGE_TEST_KEEP, "keep");
+			assert.equal(env.BRIDGE_TEST_DROP, "drop");
+		}
+
+		// config.env applies on top after stripping; empty string removes a variable.
+		captured.length = 0;
+		const envOverrides = { ANTHROPIC_BASE_URL: "https://proxy.example", BRIDGE_TEST_DROP: "", CUSTOM_VAR: "1" };
+		const customConfig = () => ({ ...defaultConfig(), env: envOverrides });
+		const customEngine = new ClaudeEngine({ config: customConfig, executable: () => "/bin/claude", cwd: () => "/tmp", onSession: () => {}, query: captureQuery });
+		await collect(customEngine.stream(model, context([{ role: "user", content: "hi", timestamp: 3 }])));
+		await probeClaudeModels({ executable: "/bin/claude", cwd: "/tmp", env: envOverrides, query: captureQuery });
+
+		assert.equal(captured.length, 2);
+		for (const env of captured) {
+			assert.equal(env.ANTHROPIC_BASE_URL, "https://proxy.example");
+			assert.equal("ANTHROPIC_API_KEY" in env, false);
+			assert.equal("ANTHROPIC_AUTH_TOKEN" in env, false);
+			assert.equal("BRIDGE_TEST_DROP" in env, false);
+			assert.equal(env.CUSTOM_VAR, "1");
+			assert.equal(env.BRIDGE_TEST_KEEP, "keep");
+		}
+	} finally {
+		for (const [k, v] of Object.entries(saved)) {
+			if (v === undefined) delete process.env[k];
+			else process.env[k] = v;
+		}
+	}
 });

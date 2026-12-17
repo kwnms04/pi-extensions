@@ -86,7 +86,7 @@ export class ClaudeBridge {
 						if (!exe) return stamp(this.models());
 						const live = this.modelRegistry?.getProvider("anthropic")?.getModels() ?? [];
 						try {
-							const supported = await this.probeModels({ executable: exe, cwd: this.cwd, signal: refreshCtx.signal });
+							const supported = await this.probeModels({ executable: exe, cwd: this.cwd, env: this.config.env, signal: refreshCtx.signal });
 							const merged = mergeClaudeModels(claudeModels(), live, supported);
 							this.cachedModels = merged;
 							debug("model refresh", { live: live.length, supported: supported.length, total: merged.length });

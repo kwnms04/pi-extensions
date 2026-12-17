@@ -16,6 +16,8 @@ export interface BridgeConfig {
 	forceEffort?: Effort;
 	/** Per-model override; keys are bare ids, `bridge/<id>` or `*`. Beats forceEffort. */
 	modelEffortOverrides: Record<string, Effort>;
+	/** Extra env vars for the child claude process; empty string removes the variable. */
+	env: Record<string, string>;
 	debug: boolean;
 }
 
@@ -33,6 +35,7 @@ export function defaultConfig(): BridgeConfig {
 		enabled: true,
 		fastMode: false,
 		modelEffortOverrides: {},
+		env: {},
 		debug: false,
 	};
 }
@@ -61,6 +64,9 @@ export function mergeConfig(base: BridgeConfig, raw: unknown): BridgeConfig {
 	else if (isEffort(r.forceEffort)) out.forceEffort = r.forceEffort;
 	if (r.modelEffortOverrides && typeof r.modelEffortOverrides === "object") {
 		for (const [k, v] of Object.entries(r.modelEffortOverrides)) if (isEffort(v)) out.modelEffortOverrides[k] = v;
+	}
+	if (r.env && typeof r.env === "object" && !Array.isArray(r.env)) {
+		for (const [k, v] of Object.entries(r.env)) if (typeof v === "string") out.env[k] = v;
 	}
 	if (typeof r.debug === "boolean") out.debug = r.debug;
 	return out;

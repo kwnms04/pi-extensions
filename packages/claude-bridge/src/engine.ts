@@ -17,6 +17,27 @@ export const MCP_SERVER = "bridge";
 const TOOL_PREFIX = `mcp__${MCP_SERVER}__`;
 const TOOL_USE_ID_META = "claudecode/toolUseId";
 
+/** External Anthropic env vars stripped by default so the child claude uses subscription login. */
+export const STRIPPED_ANTHROPIC_ENV = ["ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"] as const;
+
+/** Build the child claude env: strip external Anthropic vars, apply defaults, then config overrides ("" removes). */
+export function buildChildEnv(
+	overrides?: Record<string, string>,
+	extra?: Record<string, string>,
+	base: NodeJS.ProcessEnv = process.env,
+): Record<string, string | undefined> {
+	const env: Record<string, string | undefined> = { ...base };
+	for (const key of STRIPPED_ANTHROPIC_ENV) delete env[key];
+	if (extra) Object.assign(env, extra);
+	if (overrides) {
+		for (const [k, v] of Object.entries(overrides)) {
+			if (v === "") delete env[k];
+			else env[k] = v;
+		}
+	}
+	return env;
+}
+
 /** Claude Code built-ins, removed by name as well as by `tools: []` (from pi-claude-bridge). */
 export const DISALLOWED_BUILTIN_TOOLS = [
 	"Read", "Write", "Edit", "MultiEdit", "Glob", "Grep", "Bash", "NotebookEdit", "WebFetch", "WebSearch",
@@ -155,12 +176,11 @@ export class ClaudeEngine {
 			settingSources: [],
 			mcpServers: { [MCP_SERVER]: { type: "sdk", name: MCP_SERVER, instance: this.mcpServer(tools, () => active) } },
 			includePartialMessages: true,
-			env: {
-				...(process.env as Record<string, string>),
+			env: buildChildEnv(config.env, {
 				ENABLE_CLAUDEAI_MCP_SERVERS: "0",
 				DISABLE_AUTO_COMPACT: "1",
 				CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
-			},
+			}),
 			settings: { env: { ENABLE_CLAUDEAI_MCP_SERVERS: "0" }, ...(config.fastMode ? { fastMode: true } : {}) } as Options["settings"],
 			...(effort ? { effort: effort as Options["effort"], extraArgs: { "thinking-display": "summarized" } } : {}),
 			...(resume ? { resume } : {}),
@@ -373,7 +393,7 @@ export class ClaudeEngine {
 				cwd: this.deps.cwd(), model: model.id, pathToClaudeCodeExecutable: exe, systemPrompt: getCurrentSystemPrompt(context.messages),
 				tools: [], disallowedTools: DISALLOWED_BUILTIN_TOOLS, permissionMode: "dontAsk", strictMcpConfig: true, settingSources: [],
 				persistSession: false, maxTurns: 1, abortController: abort,
-				env: { ...(process.env as Record<string, string>), ENABLE_CLAUDEAI_MCP_SERVERS: "0", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1" },
+				env: buildChildEnv(this.deps.config().env, { ENABLE_CLAUDEAI_MCP_SERVERS: "0", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1" }),
 			},
 		});
 		let text = "";
@@ -424,6 +444,7 @@ export interface ProbeModelsOptions {
 	cwd: string;
 	signal?: AbortSignal;
 	timeoutMs?: number;
+	env?: Record<string, string>;
 	/** Test seam. */
 	query?: typeof query;
 }
@@ -455,11 +476,10 @@ export async function probeClaudeModels(opts: ProbeModelsOptions): Promise<Model
 				settingSources: [],
 				persistSession: false,
 				settings: { disableAllHooks: true, env: { ENABLE_CLAUDEAI_MCP_SERVERS: "0" } } as Options["settings"],
-				env: {
-					...(process.env as Record<string, string>),
+				env: buildChildEnv(opts.env, {
 					ENABLE_CLAUDEAI_MCP_SERVERS: "0",
 					CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
-				},
+				}),
 			},
 		});
 		const supported = probe.supportedModels();

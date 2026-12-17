@@ -131,7 +131,7 @@ test("ClaudeBridge fetchModels updates provider models on refresh and keeps prev
 			return [{ value: "claude-opus-6-0", displayName: "Claude Opus 6", description: "", supportedEffortLevels: ["high", "max"] }];
 		},
 	});
-	bridge.config = { enabled: true, fastMode: false, modelEffortOverrides: {}, debug: false };
+	bridge.config = { enabled: true, fastMode: false, modelEffortOverrides: {}, env: {}, debug: false };
 	bridge.claudeExe = "/usr/bin/claude";
 	bridge.claudeReady = () => true;
 	bridge.register("test");
